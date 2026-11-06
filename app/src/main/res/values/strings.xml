@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Robin</string>
+    <string name="accessibility_service_desc">Permite a Robin pegar el texto que dictes por voz directamente en el campo de texto enfocado en cualquier aplicación. No recopila ni transmite ningún dato.</string>
 </resources>

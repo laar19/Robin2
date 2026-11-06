@@ -1,40 +1,70 @@
+import java.util.Properties
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
   alias(libs.plugins.google.devtools.ksp)
   alias(libs.plugins.roborazzi)
-  alias(libs.plugins.secrets)
 }
 
 android {
-  namespace = "com.example"
+  namespace = "com.robin.app"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.robin.stttts"
+    applicationId = "com.robin.app"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = 18
+    versionName = "3.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
   signingConfigs {
     create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
-      val sFile = file(keystorePath)
-      if (sFile.exists()) {
+      // 1. Read from keystore.properties if present
+      val keystorePropsFile = rootProject.file("keystore.properties")
+      val keystoreProps = Properties()
+      if (keystorePropsFile.exists()) {
+        keystoreProps.load(keystorePropsFile.inputStream())
+      }
+
+      val envOrProp = { name: String ->
+        System.getenv(name) ?: keystoreProps.getProperty(name)
+      }
+
+      val keystorePath = envOrProp("KEYSTORE_PATH")
+      val storePwd = envOrProp("STORE_PASSWORD")
+      val kAlias = envOrProp("KEY_ALIAS")
+      val keyPwd = envOrProp("KEY_PASSWORD")
+
+      val missing = mutableListOf<String>()
+      if (keystorePath.isNullOrBlank()) missing.add("KEYSTORE_PATH")
+      if (storePwd.isNullOrBlank()) missing.add("STORE_PASSWORD")
+      if (kAlias.isNullOrBlank()) missing.add("KEY_ALIAS")
+      if (keyPwd.isNullOrBlank()) missing.add("KEY_PASSWORD")
+
+      val sFile = if (!keystorePath.isNullOrBlank()) file(keystorePath) else null
+      if (sFile != null && sFile.exists() && missing.isEmpty()) {
         storeFile = sFile
-        storePassword = System.getenv("STORE_PASSWORD") ?: "android"
-        keyAlias = System.getenv("KEY_ALIAS") ?: "upload"
-        keyPassword = System.getenv("KEY_PASSWORD") ?: "android"
+        storePassword = storePwd
+        keyAlias = kAlias
+        keyPassword = keyPwd
       } else {
-        // Fallback to debug keystore to prevent compilation errors when keystore is not yet generated
-        storeFile = file("${rootDir}/debug.keystore")
-        storePassword = "android"
-        keyAlias = "androiddebugkey"
-        keyPassword = "android"
+        // Only fail when running release assemble/bundle tasks
+        gradle.taskGraph.whenReady {
+          val hasReleaseTask = allTasks.any { task ->
+            task.name.contains("Release", ignoreCase = true) &&
+                    (task.name.startsWith("assemble") || task.name.startsWith("bundle"))
+          }
+          if (hasReleaseTask) {
+            val fileMsg = if (sFile != null && !sFile.exists()) " [Archivo '$keystorePath' no existe]" else ""
+            throw org.gradle.api.GradleException(
+              "Fallo de firma release: faltan credenciales requeridas o archivo de keystore inválido: ${missing.joinToString()}$fileMsg. Configura keystore.properties o variables de entorno."
+            )
+          }
+        }
       }
     }
     create("debugConfig") {
@@ -48,7 +78,8 @@ android {
   buildTypes {
     release {
       isCrunchPngs = false
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       signingConfig = signingConfigs.getByName("release")
     }
@@ -67,15 +98,7 @@ android {
   testOptions { unitTests { isIncludeAndroidResources = true } }
 }
 
-// Configure the Secrets Gradle Plugin to use .env and .env.example files
-// to match the convention used in Web projects.
-secrets {
-  propertiesFileName = ".env"
-  defaultPropertiesFileName = ".env.example"
-}
-
 // Some unused dependencies are commented out below instead of being removed.
-// This makes it easy to add them back in the future if needed.
 dependencies {
   implementation(platform(libs.androidx.compose.bom))
   implementation(platform(libs.firebase.bom))

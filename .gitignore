@@ -16,3 +16,9 @@
 local.properties
 .env
 debug.keystore
+
+# Release signing and Keystore files
+keystore.properties
+*.jks
+*.keystore
+!debug.keystore

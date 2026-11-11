@@ -19,6 +19,10 @@ android {
     versionName = "3.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    ndk {
+      abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a", "x86_64"))
+    }
   }
 
   signingConfigs {
@@ -96,6 +100,15 @@ android {
     buildConfig = true
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
+
+  splits {
+    abi {
+      isEnable = true
+      reset()
+      include("arm64-v8a", "armeabi-v7a", "x86_64")
+      isUniversalApk = true
+    }
+  }
 }
 
 // Some unused dependencies are commented out below instead of being removed.
@@ -127,6 +140,11 @@ dependencies {
   // implementation(libs.firebase.ai)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
+  implementation(libs.androidx.work.runtime.ktx)
+  implementation(libs.vosk.android)
+  implementation("net.java.dev.jna:jna:5.13.0@aar")
+  implementation(files("libs/sherpa-onnx-2.0.1.aar"))
+  implementation(libs.commons.compress)
   implementation(libs.logging.interceptor)
   implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)

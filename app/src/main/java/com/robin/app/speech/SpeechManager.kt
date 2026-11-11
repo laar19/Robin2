@@ -91,6 +91,10 @@ class SpeechManager(private val context: Context) : OnDeviceSpeechRecognizerHelp
         _errorState.value = message
     }
 
+    fun setLiveTranscript(text: String) {
+        _textState.value = text
+    }
+
     fun startListening(languageCode: String = "es") {
         _errorState.value = null
         _textState.value = ""

@@ -57,6 +57,9 @@ import com.robin.app.ui.components.GeometricRobinBirdCanvas
 import com.robin.app.ui.theme.MyApplicationTheme
 import com.robin.app.viewmodel.MainViewModel
 import com.robin.app.speech.ModelDownloadManager
+import com.robin.app.speech.SpeechModel
+import com.robin.app.speech.ModelState
+import com.robin.app.speech.DownloadStatus
 
 class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
@@ -175,19 +178,62 @@ fun RobinMainScreen(viewModel: MainViewModel) {
                 }
             }
 
-            matchError?.let {
+            val pendingRetry by viewModel.pendingRetry.collectAsStateWithLifecycle()
+
+            if (matchError != null || pendingRetry != null) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 8.dp)
+                        .padding(vertical = 8.dp),
+                    shape = RoundedCornerShape(12.dp)
                 ) {
-                    Text(
-                        text = "⚠ $it",
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(12.dp),
-                        style = MaterialTheme.typography.bodyMedium
-                    )
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = matchError ?: RobinTranslations.get("pending_retry_msg", uiLanguage),
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+
+                        if (pendingRetry != null) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                TextButton(
+                                    onClick = { viewModel.discardPendingAudio() }
+                                ) {
+                                    Text(
+                                        RobinTranslations.get("discard_audio", uiLanguage),
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Button(
+                                    onClick = { viewModel.retryPendingWhisperApi() },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.error,
+                                        contentColor = MaterialTheme.colorScheme.onError
+                                    )
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(RobinTranslations.get("retry_btn", uiLanguage))
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -324,6 +370,7 @@ fun SpeechToTextTab(
     val isVoskDownloaded by viewModel.isVoskDownloaded.collectAsStateWithLifecycle()
     val isWhisperDownloaded by viewModel.isWhisperDownloaded.collectAsStateWithLifecycle()
     val isPiperDownloaded by viewModel.isPiperDownloaded.collectAsStateWithLifecycle()
+    val modelStatesMap by viewModel.modelStatesMap.collectAsStateWithLifecycle()
 
     Column(
         modifier = Modifier
@@ -412,34 +459,119 @@ fun SpeechToTextTab(
                         if (uiLanguage == "en") "Android STT (Google network)" else "Android STT (red de Google)"
                     }
 
-                    val engines = listOf(
-                        Triple("android_stt", androidSttLabel, true),
-                        Triple("vosk", "Vosk STT ($notAvailableText)", false),
-                        Triple("whisper_cpp", "Whisper CPP ($notAvailableText)", false),
-                        Triple("whisper_api", "Whisper API", true),
-                        Triple("gemini_cloud", "Gemini Cloud", true)
-                    )
-                    engines.forEach { (key, label, isEnabled) ->
+                    val voskModelId = if (currentLanguage == "en") "vosk_en" else "vosk_es"
+                    val isVoskInstalledForLang = modelStatesMap[voskModelId]?.status == com.robin.app.speech.DownloadStatus.INSTALLED ||
+                            com.robin.app.speech.ModelDownloadManager.isModelDownloaded(context, voskModelId)
+
+                    // 1. Android STT
+                    Button(
+                        onClick = { viewModel.setChosenEngine("android_stt") },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (currentEngine == "android_stt") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                            contentColor = if (currentEngine == "android_stt") MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text(androidSttLabel, style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold))
+                    }
+
+                    // 2. Vosk STT (Offline) - Enabled only if model is installed; otherwise shows "Descargar" button
+                    if (isVoskInstalledForLang) {
                         Button(
-                            onClick = { if (isEnabled) viewModel.chosenEngine.value = key },
-                            enabled = isEnabled,
+                            onClick = { viewModel.setChosenEngine("vosk") },
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (currentEngine == key) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                                contentColor = if (currentEngine == key) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                                disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                                containerColor = if (currentEngine == "vosk") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = if (currentEngine == "vosk") MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
                             ),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         ) {
-                            Text(label, style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold))
+                            Text("Vosk STT (Offline)", style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold))
                         }
+                    } else {
+                        FilledTonalButton(
+                            onClick = { viewModel.downloadModel(voskModelId) },
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(13.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (uiLanguage == "en") "Download Vosk ($currentLanguage)" else "Descargar Vosk ($currentLanguage)",
+                                style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            )
+                        }
+                    }
+
+                    // 3. Whisper Local (Offline) powered by sherpa-onnx
+                    val isWhisperInstalled = isWhisperDownloaded ||
+                            modelStatesMap[com.robin.app.speech.ModelDownloadManager.WHISPER_TINY]?.status == com.robin.app.speech.DownloadStatus.INSTALLED ||
+                            com.robin.app.speech.ModelDownloadManager.isModelDownloaded(context, com.robin.app.speech.ModelDownloadManager.WHISPER_TINY)
+
+                    if (isWhisperInstalled) {
+                        Button(
+                            onClick = { viewModel.setChosenEngine("whisper_cpp") },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (currentEngine == "whisper_cpp") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = if (currentEngine == "whisper_cpp") MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("Whisper Local (Offline)", style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold))
+                        }
+                    } else {
+                        FilledTonalButton(
+                            onClick = { viewModel.downloadModel(com.robin.app.speech.ModelDownloadManager.WHISPER_TINY) },
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(13.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (uiLanguage == "en") "Download Whisper Tiny" else "Descargar Whisper Tiny",
+                                style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            )
+                        }
+                    }
+
+                    // 4. Whisper API
+                    Button(
+                        onClick = { viewModel.setChosenEngine("whisper_api") },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (currentEngine == "whisper_api") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                            contentColor = if (currentEngine == "whisper_api") MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("Whisper API", style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold))
+                    }
+
+                    // 5. Gemini Cloud
+                    Button(
+                        onClick = { viewModel.setChosenEngine("gemini_cloud") },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (currentEngine == "gemini_cloud") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                            contentColor = if (currentEngine == "gemini_cloud") MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("Gemini Cloud", style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold))
                     }
                 }
 
                 // 2.5 Model Missing Banner warn context (Geometric theme aligned)
-                if ((currentEngine == "vosk" && !isVoskDownloaded) || (currentEngine == "whisper_cpp" && !isWhisperDownloaded)) {
-                    val missingModelId = if (currentEngine == "vosk") "vosk" else "whisper"
-                    val missingModelName = if (currentEngine == "vosk") "Vosk" else "Whisper"
+                val currentVoskModelId = if (currentLanguage == "en") "vosk_en" else "vosk_es"
+                val isCurrentVoskInstalled = modelStatesMap[currentVoskModelId]?.status == com.robin.app.speech.DownloadStatus.INSTALLED ||
+                        com.robin.app.speech.ModelDownloadManager.isModelDownloaded(context, currentVoskModelId)
+
+                if (currentEngine == "vosk" && !isCurrentVoskInstalled) {
+                    val missingModelId = currentVoskModelId
+                    val missingModelName = if (currentVoskModelId == "vosk_es") "Vosk Español" else "Vosk English"
                     Spacer(modifier = Modifier.height(12.dp))
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -614,8 +746,13 @@ fun SpeechToTextTab(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             )
+            val totalModelsBytes by viewModel.totalModelsStorageBytes.collectAsStateWithLifecycle()
+            val modelsMb = totalModelsBytes.toDouble() / (1024.0 * 1024.0)
             Text(
-                text = "Almacenamiento Local: 18.2 MB / 209 MB de Modelos",
+                text = if (uiLanguage == "en")
+                    "Local Models Storage: %.1f MB used".format(modelsMb)
+                else
+                    "Almacenamiento de Modelos: %.1f MB usados".format(modelsMb),
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
@@ -765,7 +902,9 @@ fun TextToSpeechTab(viewModel: MainViewModel) {
     val speechRate by viewModel.currentTtsSpeechRate.collectAsStateWithLifecycle()
     val pitch by viewModel.currentTtsPitch.collectAsStateWithLifecycle()
     val isPiperDownloaded by viewModel.isPiperDownloaded.collectAsStateWithLifecycle()
+    val modelStatesMap by viewModel.modelStatesMap.collectAsStateWithLifecycle()
     val uiLanguage by viewModel.uiLanguage.collectAsStateWithLifecycle()
+    val context = LocalContext.current
 
     LaunchedEffect(Unit) {
         viewModel.importedTtsText.collect { loadedText ->
@@ -823,23 +962,24 @@ fun TextToSpeechTab(viewModel: MainViewModel) {
                     }
 
                     Button(
-                        onClick = { /* Disabled until Phase 4 */ },
-                        enabled = false,
+                        onClick = { viewModel.chosenTtsEngine.value = "piper" },
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                            disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                            containerColor = if (currentTtsEngine == "piper") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                            contentColor = if (currentTtsEngine == "piper") MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
                         ),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Piper ($notAvailableText)", style = TextStyleWithSafeSize())
+                        Text("Piper TTS (Neural)", style = TextStyleWithSafeSize())
                     }
                 }
             }
         }
 
-        if (currentTtsEngine == "piper" && !isPiperDownloaded) {
+        val piperModelId = if (currentLanguage == "en") com.robin.app.speech.ModelDownloadManager.PIPER_EN else com.robin.app.speech.ModelDownloadManager.PIPER_ES
+        val isPiperModelInstalledForLang = modelStatesMap[piperModelId]?.status == com.robin.app.speech.DownloadStatus.INSTALLED ||
+                com.robin.app.speech.ModelDownloadManager.isModelDownloaded(context, piperModelId)
+
+        if (currentTtsEngine == "piper" && !isPiperModelInstalledForLang) {
             Spacer(modifier = Modifier.height(12.dp))
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -859,8 +999,9 @@ fun TextToSpeechTab(viewModel: MainViewModel) {
                         modifier = Modifier.size(24.dp)
                     )
                     Column(modifier = Modifier.weight(1f)) {
+                        val voiceLabel = if (piperModelId == com.robin.app.speech.ModelDownloadManager.PIPER_ES) "Piper Español (Davefx)" else "Piper English (Amy)"
                         Text(
-                            text = RobinTranslations.get("warn_missing_model", uiLanguage) + " (Piper)",
+                            text = RobinTranslations.get("warn_missing_model", uiLanguage) + " ($voiceLabel)",
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onErrorContainer)
                         )
                         Text(
@@ -869,7 +1010,7 @@ fun TextToSpeechTab(viewModel: MainViewModel) {
                         )
                     }
                     Button(
-                        onClick = { viewModel.downloadModel("piper") },
+                        onClick = { viewModel.downloadModel(piperModelId) },
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         shape = RoundedCornerShape(8.dp)
@@ -958,21 +1099,86 @@ fun TextToSpeechTab(viewModel: MainViewModel) {
             }
         }
 
+        val isPiperGenerating by viewModel.isPiperGenerating.collectAsStateWithLifecycle()
+        val isPiperPlaying by viewModel.isPiperPlaying.collectAsStateWithLifecycle()
+        val lastPiperFile by viewModel.lastGeneratedPiperFile.collectAsStateWithLifecycle()
+
+        if (isPiperGenerating) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = if (uiLanguage == "en") "Generating neural audio with Piper..." else "Generando audio neuronal con Piper...",
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    )
+                }
+            }
+        }
+
         Spacer(modifier = Modifier.height(20.dp))
 
-        // Action Trigger Button
-        Button(
-            onClick = { viewModel.speakText(textToSpeak) },
-            enabled = textToSpeak.isNotBlank(),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(54.dp),
-            shape = RoundedCornerShape(12.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+        // Action Trigger Button & Export/Share Button
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(Icons.Filled.VolumeUp, contentDescription = "Hablar")
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(RobinTranslations.get("speak_btn", uiLanguage), style = TextStyleWithSafeSize())
+            Button(
+                onClick = { viewModel.speakText(textToSpeak) },
+                enabled = textToSpeak.isNotBlank() && !isPiperGenerating,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(54.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+            ) {
+                Icon(
+                    imageVector = if (isPiperPlaying) Icons.Filled.Stop else Icons.Filled.VolumeUp,
+                    contentDescription = "Hablar"
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (isPiperGenerating)
+                        (if (uiLanguage == "en") "Generating..." else "Generando...")
+                    else
+                        RobinTranslations.get("speak_btn", uiLanguage),
+                    style = TextStyleWithSafeSize()
+                )
+            }
+
+            if (currentTtsEngine == "piper" && lastPiperFile != null && lastPiperFile!!.exists()) {
+                FilledTonalButton(
+                    onClick = { viewModel.shareExportedPiperAudio(context) },
+                    modifier = Modifier.height(54.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                ) {
+                    Icon(Icons.Default.Share, contentDescription = "Exportar audio")
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (uiLanguage == "en") "Export WAV" else "Exportar WAV",
+                        style = TextStyleWithSafeSize().copy(fontWeight = FontWeight.Bold)
+                    )
+                }
+            }
         }
     }
 }
@@ -1228,12 +1434,10 @@ fun SettingsDialog(viewModel: MainViewModel, onDismiss: () -> Unit) {
     val whisperApiEndpoint by viewModel.whisperApiEndpoint.collectAsStateWithLifecycle()
     val ttsModelName by viewModel.ttsModelName.collectAsStateWithLifecycle()
 
-    val isVoskDownloaded by viewModel.isVoskDownloaded.collectAsStateWithLifecycle()
-    val isWhisperDownloaded by viewModel.isWhisperDownloaded.collectAsStateWithLifecycle()
-    val isPiperDownloaded by viewModel.isPiperDownloaded.collectAsStateWithLifecycle()
-
-    val progressMap by ModelDownloadManager.downloadProgressMap.collectAsStateWithLifecycle()
-    val statusMap by ModelDownloadManager.downloadStatusMap.collectAsStateWithLifecycle()
+    val speechModels by viewModel.speechModels.collectAsStateWithLifecycle()
+    val modelStates by viewModel.modelStatesMap.collectAsStateWithLifecycle()
+    val totalStorageBytes by viewModel.totalModelsStorageBytes.collectAsStateWithLifecycle()
+    val downloadWifiOnly by viewModel.downloadWifiOnly.collectAsStateWithLifecycle()
 
     Dialog(onDismissRequest = onDismiss) {
         Card(
@@ -1489,6 +1693,10 @@ fun SettingsDialog(viewModel: MainViewModel, onDismiss: () -> Unit) {
                         }
                     )
 
+                    val isEndpointHttps = remember(whisperApiEndpoint) {
+                        com.robin.app.api.WhisperApiClient.isHttps(whisperApiEndpoint)
+                    }
+
                     OutlinedTextField(
                         value = whisperApiEndpoint,
                         onValueChange = { viewModel.setWhisperApiEndpoint(it) },
@@ -1499,15 +1707,148 @@ fun SettingsDialog(viewModel: MainViewModel, onDismiss: () -> Unit) {
                         singleLine = true
                     )
 
+                    if (!isEndpointHttps && whisperApiEndpoint.isNotBlank()) {
+                        Text(
+                            text = "⚠ " + RobinTranslations.get("http_insecure_warn", uiLanguage),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                        )
+                    }
+
+                    // STT Model configuration (e.g. whisper-1)
+                    val sttModelName by viewModel.sttModelName.collectAsStateWithLifecycle()
+                    OutlinedTextField(
+                        value = sttModelName,
+                        onValueChange = { viewModel.setSttModelName(it) },
+                        label = { Text(RobinTranslations.get("stt_model_label", uiLanguage)) },
+                        placeholder = { Text("whisper-1") },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        singleLine = true
+                    )
+
+                    // Test connection button
+                    val isTestingConnection by viewModel.isTestingConnection.collectAsStateWithLifecycle()
+                    val testResult by viewModel.testConnectionResult.collectAsStateWithLifecycle()
+
+                    FilledTonalButton(
+                        onClick = { viewModel.testWhisperApiConnection() },
+                        enabled = !isTestingConnection,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        if (isTestingConnection) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(RobinTranslations.get("testing_connection", uiLanguage))
+                        } else {
+                            Icon(Icons.Default.NetworkCheck, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(RobinTranslations.get("test_connection_btn", uiLanguage))
+                        }
+                    }
+
+                    testResult?.let { resultText ->
+                        Surface(
+                            color = if (resultText.startsWith("Éxito") || resultText.startsWith("Success"))
+                                Color(0xFF10B981).copy(alpha = 0.15f)
+                            else
+                                MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = resultText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (resultText.startsWith("Éxito") || resultText.startsWith("Success"))
+                                    Color(0xFF047857)
+                                else
+                                    MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+                    // TTS Configuration section
+                    Text(
+                        text = if (uiLanguage == "en") "TTS Synthesis Model Configuration" else "Configuración del Modelo TTS",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                    )
+
                     OutlinedTextField(
                         value = ttsModelName,
                         onValueChange = { viewModel.setTtsModelName(it) },
-                        label = { Text("TTS Model Name Config") },
+                        label = { Text(RobinTranslations.get("tts_model_label", uiLanguage)) },
                         placeholder = { Text(RobinTranslations.get("tts_model_placeholder", uiLanguage)) },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
                         singleLine = true
                     )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+                    // Wi-Fi Only constraint toggle
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f))
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = RobinTranslations.get("wifi_only_label", uiLanguage),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold)
+                            )
+                            Text(
+                                text = RobinTranslations.get("wifi_only_desc", uiLanguage),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = downloadWifiOnly,
+                            onCheckedChange = { viewModel.setDownloadWifiOnly(it) }
+                        )
+                    }
+
+                    // Total Models Storage Used Card
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Icon(
+                                    imageVector = Icons.Default.Storage,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = RobinTranslations.get("models_total_storage", uiLanguage),
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
+                                )
+                            }
+                            val mb = totalStorageBytes.toDouble() / (1024.0 * 1024.0)
+                            Text(
+                                text = "%.1f MB".format(mb),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                            )
+                        }
+                    }
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
 
@@ -1517,27 +1858,23 @@ fun SettingsDialog(viewModel: MainViewModel, onDismiss: () -> Unit) {
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                     )
 
-                    val overlayModels = listOf(
-                        Triple("vosk", "STT", Triple("Vosk STT Mini", "es-0.22 • 42 MB", isVoskDownloaded)),
-                        Triple("whisper", "STT", Triple("Whisper GGML-Tiny", "es • 75 MB", isWhisperDownloaded)),
-                        Triple("piper", "TTS", Triple("Piper TTS Neural", "es_ES • 48 MB", isPiperDownloaded))
-                    )
-
-                    overlayModels.filter { it.second == "STT" }.forEach { (id, _, details) ->
-                        val (name, desc, state) = details
-                        ModelDownloadRow(
-                            id = id,
-                            name = name,
-                            description = desc,
-                            isDownloaded = state,
-                            progress = progressMap[id],
-                            customStatus = statusMap[id],
-                            viewModel = viewModel,
+                    val sttModels = speechModels.filter { it.category == "STT" }
+                    sttModels.forEach { model ->
+                        val state = modelStates[model.id] ?: ModelState(
+                            status = if (ModelDownloadManager.isModelDownloaded(context, model.id)) DownloadStatus.INSTALLED
+                            else DownloadStatus.NOT_DOWNLOADED
+                        )
+                        ModelDownloadCard(
+                            model = model,
+                            state = state,
+                            onDownload = { viewModel.downloadModel(model.id) },
+                            onCancel = { viewModel.cancelDownload(model.id) },
+                            onDelete = { viewModel.deleteModel(model.id) },
                             uiLanguage = uiLanguage
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(4.dp))
+                    Spacer(modifier = Modifier.height(6.dp))
 
                     // TTS Category Section
                     Text(
@@ -1545,16 +1882,18 @@ fun SettingsDialog(viewModel: MainViewModel, onDismiss: () -> Unit) {
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                     )
 
-                    overlayModels.filter { it.second == "TTS" }.forEach { (id, _, details) ->
-                        val (name, desc, state) = details
-                        ModelDownloadRow(
-                            id = id,
-                            name = name,
-                            description = desc,
-                            isDownloaded = state,
-                            progress = progressMap[id],
-                            customStatus = statusMap[id],
-                            viewModel = viewModel,
+                    val ttsModels = speechModels.filter { it.category == "TTS" }
+                    ttsModels.forEach { model ->
+                        val state = modelStates[model.id] ?: ModelState(
+                            status = if (ModelDownloadManager.isModelDownloaded(context, model.id)) DownloadStatus.INSTALLED
+                            else DownloadStatus.NOT_DOWNLOADED
+                        )
+                        ModelDownloadCard(
+                            model = model,
+                            state = state,
+                            onDownload = { viewModel.downloadModel(model.id) },
+                            onCancel = { viewModel.cancelDownload(model.id) },
+                            onDelete = { viewModel.deleteModel(model.id) },
                             uiLanguage = uiLanguage
                         )
                     }
@@ -1577,22 +1916,20 @@ fun SettingsDialog(viewModel: MainViewModel, onDismiss: () -> Unit) {
 }
 
 @Composable
-fun ModelDownloadRow(
-    id: String,
-    name: String,
-    description: String,
-    isDownloaded: Boolean,
-    progress: Float?,
-    customStatus: String?,
-    viewModel: MainViewModel,
+fun ModelDownloadCard(
+    model: SpeechModel,
+    state: ModelState,
+    onDownload: () -> Unit,
+    onCancel: () -> Unit,
+    onDelete: () -> Unit,
     uiLanguage: String
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.2f))
-            .padding(10.dp)
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f))
+            .padding(12.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1600,12 +1937,27 @@ fun ModelDownloadRow(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = model.name,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold)
+                    )
+                    Surface(
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(4.dp)
+                    ) {
+                        Text(
+                            text = model.formattedSize,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = name,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold)
-                )
-                Text(
-                    text = description,
+                    text = model.description,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1613,21 +1965,10 @@ fun ModelDownloadRow(
 
             Spacer(modifier = Modifier.width(8.dp))
 
-            if (progress != null) {
-                Column(horizontalAlignment = Alignment.End) {
-                    Text(
-                        text = if (uiLanguage == "en") "Downloading..." else "Descargando...",
-                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                    )
-                    Text(
-                        text = "${(progress * 100).toInt()}%",
-                        style = MaterialTheme.typography.labelSmall
-                    )
-                }
-            } else {
-                if (isDownloaded) {
+            when (state.status) {
+                DownloadStatus.INSTALLED -> {
                     Button(
-                        onClick = { viewModel.deleteModel(id) },
+                        onClick = onDelete,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.errorContainer,
                             contentColor = MaterialTheme.colorScheme.onErrorContainer
@@ -1635,51 +1976,91 @@ fun ModelDownloadRow(
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                         shape = RoundedCornerShape(8.dp)
                     ) {
+                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
                         Text(RobinTranslations.get("btn_del", uiLanguage), fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
-                } else {
-                    Button(
-                        onClick = { viewModel.downloadModel(id) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary
-                        ),
+                }
+                DownloadStatus.DOWNLOADING,
+                DownloadStatus.ENQUEUED -> {
+                    OutlinedButton(
+                        onClick = onCancel,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                         shape = RoundedCornerShape(8.dp)
                     ) {
-                        Text(RobinTranslations.get("btn_down", uiLanguage), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(RobinTranslations.get("btn_cancel", uiLanguage), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                DownloadStatus.NOT_DOWNLOADED,
+                DownloadStatus.FAILED -> {
+                    Button(
+                        onClick = onDownload,
+                        enabled = model.available,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        if (model.available) {
+                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(RobinTranslations.get("btn_down", uiLanguage), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        } else {
+                            Text(RobinTranslations.get("not_available_yet", uiLanguage), fontSize = 10.sp)
+                        }
                     }
                 }
             }
         }
 
-        if (progress != null) {
+        if (state.status == DownloadStatus.DOWNLOADING) {
             LinearProgressIndicator(
-                progress = { progress },
+                progress = { state.progress },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 6.dp)
+                    .padding(top = 8.dp)
+                    .clip(RoundedCornerShape(4.dp)),
+                color = MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.surfaceVariant
+            )
+        } else if (state.status == DownloadStatus.ENQUEUED) {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp)
                     .clip(RoundedCornerShape(4.dp)),
                 color = MaterialTheme.colorScheme.primary,
                 trackColor = MaterialTheme.colorScheme.surfaceVariant
             )
         }
 
-        if (customStatus != null || isDownloaded) {
-            Text(
-                text = customStatus ?: (if (uiLanguage == "en") "Installed offline" else "Instalado offline"),
-                fontSize = 11.sp,
-                fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
-                color = if (isDownloaded) Color(0xFF10B981) else MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(top = 4.dp)
-            )
-        } else {
-            Text(
-                text = if (uiLanguage == "en") "Not downloaded" else "No descargado",
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                modifier = Modifier.padding(top = 4.dp)
-            )
+        val statusColor = when (state.status) {
+            DownloadStatus.INSTALLED -> Color(0xFF10B981)
+            DownloadStatus.DOWNLOADING -> MaterialTheme.colorScheme.primary
+            DownloadStatus.ENQUEUED -> MaterialTheme.colorScheme.secondary
+            DownloadStatus.FAILED -> MaterialTheme.colorScheme.error
+            DownloadStatus.NOT_DOWNLOADED -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
         }
+
+        val statusText = when (state.status) {
+            DownloadStatus.INSTALLED -> RobinTranslations.get("status_installed", uiLanguage)
+            DownloadStatus.DOWNLOADING -> "${RobinTranslations.get("status_downloading", uiLanguage)} (${(state.progress * 100).toInt()}%)"
+            DownloadStatus.ENQUEUED -> RobinTranslations.get("status_queued", uiLanguage)
+            DownloadStatus.FAILED -> state.errorMessage ?: RobinTranslations.get("status_failed", uiLanguage)
+            DownloadStatus.NOT_DOWNLOADED -> {
+                if (model.available) RobinTranslations.get("status_not_downloaded", uiLanguage)
+                else RobinTranslations.get("not_available_yet", uiLanguage)
+            }
+        }
+
+        Text(
+            text = statusText,
+            fontSize = 11.sp,
+            fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
+            color = statusColor,
+            modifier = Modifier.padding(top = 4.dp)
+        )
     }
 }
 
@@ -1722,8 +2103,25 @@ object RobinTranslations {
             "whisper_config" to Pair("Whisper API & Endpoint Customization", "Personalización de OpenAI Whisper API"),
             "whisper_key_placeholder" to Pair("Enter custom Whisper API Key...", "Introduce la clave API de Whisper..."),
             "whisper_endpoint_placeholder" to Pair("Enter custom endpoint URL...", "Introduce la URL del endpoint de Whisper..."),
+            "stt_model_label" to Pair("STT Model Name (e.g. whisper-1)", "Nombre de Modelo STT (ej. whisper-1)"),
+            "tts_model_label" to Pair("TTS Model Name (e.g. tts-1)", "Nombre de Modelo TTS (ej. tts-1)"),
             "tts_model_placeholder" to Pair("Enter TTS Model Name...", "Introduce el nombre del modelo TTS..."),
-            "not_available_yet" to Pair("Not available yet", "No disponible todavía")
+            "test_connection_btn" to Pair("Test Connection", "Probar conexión"),
+            "testing_connection" to Pair("Testing...", "Probando..."),
+            "retry_btn" to Pair("Retry", "Reintentar"),
+            "discard_audio" to Pair("Discard Audio", "Descartar Audio"),
+            "pending_retry_msg" to Pair("Saved audio ready to retry transcription", "Audio guardado listo para reintentar"),
+            "http_insecure_warn" to Pair("Warning: Endpoint does not use HTTPS. Ensure this is a private or local server.", "Advertencia: El endpoint no usa HTTPS. Asegúrate de que sea un servidor privado o local."),
+            "not_available_yet" to Pair("Not available yet", "No disponible todavía"),
+            "wifi_only_label" to Pair("Download only on Wi-Fi", "Descargar solo por Wi-Fi"),
+            "wifi_only_desc" to Pair("Avoid mobile data consumption when downloading models", "Evita el consumo de datos móviles al descargar modelos"),
+            "models_total_storage" to Pair("Total storage used by models:", "Espacio total usado por modelos:"),
+            "status_installed" to Pair("Installed (Verified)", "Instalado (Verificado)"),
+            "status_downloading" to Pair("Downloading", "Descargando"),
+            "status_queued" to Pair("Queued / Waiting for network...", "En cola / Esperando red..."),
+            "status_not_downloaded" to Pair("Not downloaded", "No descargado"),
+            "status_failed" to Pair("Download failed", "Error en la descarga"),
+            "btn_cancel" to Pair("Cancel", "Cancelar")
         )
         val value = strings[key] ?: return key
         return if (lang == "en") value.first else value.second

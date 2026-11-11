@@ -1,107 +1,255 @@
 package com.robin.app.speech
 
 import android.content.Context
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.workDataOf
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 
-data class SpeechModelInfo(
+data class SpeechModel(
     val id: String,
     val name: String,
-    val size: String,
+    val category: String, // "STT" or "TTS"
+    val url: String,
+    val sizeBytes: Long,
+    val sha256: String,
+    val type: String, // "zip" or "file"
     val description: String,
-    val targetFileName: String
+    val available: Boolean = true
+) {
+    val formattedSize: String
+        get() {
+            val mb = sizeBytes.toDouble() / (1024.0 * 1024.0)
+            return "%.1f MB".format(mb)
+        }
+}
+
+enum class DownloadStatus {
+    NOT_DOWNLOADED,
+    ENQUEUED,
+    DOWNLOADING,
+    INSTALLED,
+    FAILED
+}
+
+data class ModelState(
+    val status: DownloadStatus,
+    val progress: Float = 0f,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val errorMessage: String? = null
 )
 
-/**
- * ModelDownloadManager:
- * - Model downloads are disabled until Phase 5.
- * - Does not create fake/mock files.
- * - Real check whether model files exist on disk.
- */
 object ModelDownloadManager {
-    const val VOSK = "vosk"
-    const val WHISPER = "whisper"
-    const val PIPER = "piper"
+    const val VOSK = "vosk_es"
+    const val VOSK_EN = "vosk_en"
+    const val WHISPER_TINY = "whisper_tiny"
+    const val PIPER_ES = "piper_es"
+    const val PIPER_EN = "piper_en"
 
-    val models = listOf(
-        SpeechModelInfo(
-            id = VOSK,
-            name = "Vosk STT Mini (es-0.22)",
-            size = "45 MB",
-            description = "Modelo acústico de vocabulario general optimizado para teléfonos móviles.",
-            targetFileName = "vosk-model-small-es-0.22"
-        ),
-        SpeechModelInfo(
-            id = WHISPER,
-            name = "Whisper.cpp GGML-Tiny",
-            size = "75 MB",
-            description = "Modelo transformador de OpenAI optimizado en formato GGML C++.",
-            targetFileName = "ggml-tiny-es.bin"
-        ),
-        SpeechModelInfo(
-            id = PIPER,
-            name = "Piper TTS (es_ES-gidis)",
-            size = "14 MB",
-            description = "Modelo de voz local de alta fidelidad entrenado con redes neuronales.",
-            targetFileName = "es_ES-gidis-medium.onnx"
-        )
-    )
+    // Backward-compatible aliases
+    const val WHISPER = "whisper_tiny"
+    const val PIPER = "piper_es"
 
-    private val _downloadProgressMap = MutableStateFlow<Map<String, Float>>(emptyMap())
-    val downloadProgressMap = _downloadProgressMap.asStateFlow()
+    private var cachedCatalog: List<SpeechModel>? = null
 
-    private val _downloadStatusMap = MutableStateFlow<Map<String, String>>(emptyMap())
-    val downloadStatusMap = _downloadStatusMap.asStateFlow()
+    /**
+     * Loads models catalog from assets/models_catalog.json
+     */
+    @Synchronized
+    fun loadCatalog(context: Context): List<SpeechModel> {
+        cachedCatalog?.let { return it }
 
-    private fun getModelsDir(context: Context): File {
-        val dir = File(context.filesDir, "speech_models")
-        if (!dir.exists()) {
-            dir.mkdirs()
+        return try {
+            val jsonString = context.assets.open("models_catalog.json").bufferedReader().use { it.readText() }
+            val jsonArray = JSONArray(jsonString)
+            val list = mutableListOf<SpeechModel>()
+            for (i in 0 until jsonArray.length()) {
+                val obj = jsonArray.getJSONObject(i)
+                list.add(
+                    SpeechModel(
+                        id = obj.getString("id"),
+                        name = obj.getString("name"),
+                        category = obj.optString("category", "STT"),
+                        url = obj.optString("url", ""),
+                        sizeBytes = obj.optLong("sizeBytes", 0L),
+                        sha256 = obj.optString("sha256", ""),
+                        type = obj.optString("type", "zip"),
+                        description = obj.optString("description", ""),
+                        available = obj.optBoolean("available", true)
+                    )
+                )
+            }
+            cachedCatalog = list
+            list
+        } catch (e: Exception) {
+            emptyList()
         }
-        return dir
     }
 
-    fun getModelFile(context: Context, modelId: String): File {
-        val modelInfo = models.firstOrNull { it.id == modelId }
-            ?: throw IllegalArgumentException("Modelo no reconocido: $modelId")
-        return File(getModelsDir(context), "${modelInfo.id}/${modelInfo.targetFileName}")
-    }
-
+    /**
+     * Returns true only if installed.json marker file exists and is valid.
+     */
     fun isModelDownloaded(context: Context, modelId: String): Boolean {
         return try {
-            val file = getModelFile(context, modelId)
-            // Real check: file exists and is not empty
-            file.exists() && file.length() > 1024L
+            val markerFile = File(context.filesDir, "speech_models/$modelId/installed.json")
+            if (!markerFile.exists() || markerFile.length() < 10) return false
+            val json = JSONObject(markerFile.readText())
+            json.has("installedAt") && json.optString("id") == modelId
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun getModelDirectory(context: Context, modelId: String): File {
+        return File(context.filesDir, "speech_models/$modelId")
+    }
+
+    /**
+     * Starts download via WorkManager CoroutineWorker with Wi-Fi constraint support.
+     */
+    fun downloadModel(context: Context, modelId: String, wifiOnly: Boolean = false) {
+        val constraints = Constraints.Builder().apply {
+            if (wifiOnly) {
+                setRequiredNetworkType(NetworkType.UNMETERED)
+            } else {
+                setRequiredNetworkType(NetworkType.CONNECTED)
+            }
+        }.build()
+
+        val workRequest = OneTimeWorkRequestBuilder<ModelDownloadWorker>()
+            .setConstraints(constraints)
+            .setInputData(workDataOf(ModelDownloadWorker.KEY_MODEL_ID to modelId))
+            .addTag("model_download_$modelId")
+            .build()
+
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            "model_download_$modelId",
+            ExistingWorkPolicy.REPLACE,
+            workRequest
+        )
+    }
+
+    fun cancelDownload(context: Context, modelId: String) {
+        try {
+            WorkManager.getInstance(context).cancelUniqueWork("model_download_$modelId")
+        } catch (_: Exception) {}
+    }
+
+    fun deleteModel(context: Context, modelId: String): Boolean {
+        cancelDownload(context, modelId)
+        return try {
+            val dir = getModelDirectory(context, modelId)
+            if (dir.exists()) {
+                dir.deleteRecursively()
+            } else {
+                true
+            }
         } catch (_: Exception) {
             false
         }
     }
 
     /**
-     * Downloads are strictly disabled until Phase 5.
-     * Never writes mock bytes or fakes download progress.
+     * Returns reactive Flow with status and progress from WorkInfo and disk marker.
      */
-    fun downloadModel(context: Context, modelId: String, onComplete: (Boolean) -> Unit = {}) {
-        val current = _downloadStatusMap.value.toMutableMap()
-        current[modelId] = "Descarga desactivada hasta Fase 5"
-        _downloadStatusMap.value = current
-        onComplete(false)
+    fun getModelStateFlow(context: Context, modelId: String): Flow<ModelState> {
+        val wm = try {
+            WorkManager.getInstance(context)
+        } catch (_: Exception) {
+            null
+        }
+
+        if (wm == null) {
+            return kotlinx.coroutines.flow.flowOf(
+                if (isModelDownloaded(context, modelId)) {
+                    val catalog = loadCatalog(context)
+                    val size = catalog.firstOrNull { it.id == modelId }?.sizeBytes ?: 0L
+                    ModelState(
+                        status = DownloadStatus.INSTALLED,
+                        progress = 1.0f,
+                        downloadedBytes = size,
+                        totalBytes = size
+                    )
+                } else {
+                    ModelState(status = DownloadStatus.NOT_DOWNLOADED)
+                }
+            )
+        }
+
+        return wm.getWorkInfosForUniqueWorkFlow("model_download_$modelId")
+            .map { workInfos ->
+                if (isModelDownloaded(context, modelId)) {
+                    val catalog = loadCatalog(context)
+                    val size = catalog.firstOrNull { it.id == modelId }?.sizeBytes ?: 0L
+                    return@map ModelState(
+                        status = DownloadStatus.INSTALLED,
+                        progress = 1.0f,
+                        downloadedBytes = size,
+                        totalBytes = size
+                    )
+                }
+
+                val latest = workInfos.firstOrNull()
+                    ?: return@map ModelState(status = DownloadStatus.NOT_DOWNLOADED)
+
+                when (latest.state) {
+                    WorkInfo.State.RUNNING -> {
+                        val progress = latest.progress.getFloat(ModelDownloadWorker.KEY_PROGRESS, 0f)
+                        val downloaded = latest.progress.getLong(ModelDownloadWorker.KEY_DOWNLOADED_BYTES, 0L)
+                        val total = latest.progress.getLong(ModelDownloadWorker.KEY_TOTAL_BYTES, 0L)
+                        ModelState(
+                            status = DownloadStatus.DOWNLOADING,
+                            progress = progress,
+                            downloadedBytes = downloaded,
+                            totalBytes = total
+                        )
+                    }
+                    WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED -> {
+                        ModelState(status = DownloadStatus.ENQUEUED, progress = 0f)
+                    }
+                    WorkInfo.State.SUCCEEDED -> {
+                        if (isModelDownloaded(context, modelId)) {
+                            ModelState(status = DownloadStatus.INSTALLED, progress = 1f)
+                        } else {
+                            ModelState(status = DownloadStatus.NOT_DOWNLOADED)
+                        }
+                    }
+                    WorkInfo.State.FAILED -> {
+                        val error = latest.outputData.getString(ModelDownloadWorker.KEY_ERROR)
+                            ?: "Error en la descarga"
+                        ModelState(status = DownloadStatus.FAILED, errorMessage = error)
+                    }
+                    WorkInfo.State.CANCELLED -> {
+                        ModelState(status = DownloadStatus.NOT_DOWNLOADED)
+                    }
+                }
+            }
     }
 
-    fun deleteModel(context: Context, modelId: String): Boolean {
-        return try {
-            val file = getModelFile(context, modelId)
-            val parentDir = file.parentFile
-            if (parentDir != null && parentDir.exists()) {
-                parentDir.deleteRecursively()
+    /**
+     * Calculates total storage used by all downloaded models in bytes.
+     */
+    fun getTotalModelsStorageBytes(context: Context): Long {
+        val rootDir = File(context.filesDir, "speech_models")
+        if (!rootDir.exists() || !rootDir.isDirectory) return 0L
+
+        fun calculateDirSize(dir: File): Long {
+            var size = 0L
+            dir.listFiles()?.forEach { file ->
+                size += if (file.isDirectory) calculateDirSize(file) else file.length()
             }
-            val current = _downloadStatusMap.value.toMutableMap()
-            current[modelId] = "No descargado"
-            _downloadStatusMap.value = current
-            true
-        } catch (_: Exception) {
-            false
+            return size
         }
+
+        return calculateDirSize(rootDir)
     }
 }

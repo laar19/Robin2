@@ -18,3 +18,16 @@
 
 # Robin Data Models
 -keep class com.robin.app.data.TranscriptionItem { *; }
+
+# Vosk & JNA ProGuard Rules
+-keep class com.sun.jna.** { *; }
+-keep class * implements com.sun.jna.** { *; }
+-dontwarn com.sun.jna.**
+-keep class org.vosk.** { *; }
+-dontwarn org.vosk.**
+
+# Sherpa-ONNX Native & JNI Rules
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+-dontwarn com.k2fsa.sherpa.onnx.**
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**

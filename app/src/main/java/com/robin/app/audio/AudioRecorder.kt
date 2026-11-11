@@ -67,6 +67,11 @@ class AudioRecorder(
     private var startTimeMillis: Long = 0L
 
     /**
+     * Optional callback invoked with real-time PCM buffers for live streaming speech recognition (Vosk).
+     */
+    var pcmCallback: ((buffer: ShortArray, readSize: Int) -> Unit)? = null
+
+    /**
      * Starts recording audio to a WAV file in context.cacheDir/recordings/.
      * @return Result.success with output File, or Result.failure with descriptive exception.
      */
@@ -160,6 +165,7 @@ class AudioRecorder(
                 while (isActive && _isRecording.value) {
                     val readSamples = recorder.read(audioData, 0, audioData.size)
                     if (readSamples > 0) {
+                        pcmCallback?.invoke(audioData, readSamples)
                         byteBuffer.clear()
                         var sumSquares = 0.0
                         for (i in 0 until readSamples) {

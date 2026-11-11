@@ -1,0 +1,57 @@
+[
+  {
+    "id": "vosk_es",
+    "name": "Vosk STT Mini (es-0.42)",
+    "category": "STT",
+    "url": "https://alphacephei.com/vosk/models/vosk-model-small-es-0.42.zip",
+    "sizeBytes": 39817833,
+    "sha256": "09b239888f633ef2f0b4e09736e3d9936acfd810bc65d53fad45261762c6511f",
+    "type": "zip",
+    "description": "Modelo acústico ligero en español optimizado para reconocimiento local.",
+    "available": true
+  },
+  {
+    "id": "vosk_en",
+    "name": "Vosk STT Mini (en-us-0.15)",
+    "category": "STT",
+    "url": "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip",
+    "sizeBytes": 41205931,
+    "sha256": "30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498",
+    "type": "zip",
+    "description": "Lightweight English acoustic model optimized for on-device recognition.",
+    "available": true
+  },
+  {
+    "id": "whisper_tiny",
+    "name": "Whisper Tiny Multilingual (sherpa-onnx)",
+    "category": "STT",
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.tar.bz2",
+    "sizeBytes": 116204861,
+    "sha256": "c46116994e539aa165266d96b325252728429c12535eb9d8b6a2b10f129e66b1",
+    "type": "tar.bz2",
+    "description": "Modelo Whisper Tiny multilingüe ONNX para transcripción offline de alta precisión.",
+    "available": true
+  },
+  {
+    "id": "piper_es",
+    "name": "Piper TTS Español (es_ES DaveFX)",
+    "category": "TTS",
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-es_ES-davefx-medium.tar.bz2",
+    "sizeBytes": 67184952,
+    "sha256": "a3f6beb54a9cb893279f72978a22f807a4d9fc9c7848157b524d5cc7b7f58b22",
+    "type": "tar.bz2",
+    "description": "Voz neuronal en español de España (davefx medium) con espeak-ng-data integrado.",
+    "available": true
+  },
+  {
+    "id": "piper_en",
+    "name": "Piper TTS English (en_US Amy)",
+    "category": "TTS",
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-amy-medium.tar.bz2",
+    "sizeBytes": 67223746,
+    "sha256": "9a5d1fc497f85e8022b785bff5f8105203b1e33099ee6265203efc70b0cb0264",
+    "type": "tar.bz2",
+    "description": "High-fidelity neural English voice (amy medium) with integrated espeak-ng-data.",
+    "available": true
+  }
+]

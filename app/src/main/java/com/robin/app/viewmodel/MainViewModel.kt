@@ -9,12 +9,22 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.robin.app.api.GeminiClient
+import com.robin.app.api.WhisperApiClient
+import com.robin.app.api.WhisperApiException
 import com.robin.app.audio.AudioRecorder
+import com.robin.app.speech.engines.AndroidSttEngine
+import com.robin.app.speech.engines.GeminiSttEngine
+import com.robin.app.speech.engines.SttEngine
+import com.robin.app.speech.engines.VoskEngine
+import com.robin.app.speech.engines.WhisperApiEngine
 import com.robin.app.data.AppDatabase
 import com.robin.app.data.TranscriptionItem
 import com.robin.app.data.TranscriptionRepository
 import com.robin.app.speech.SpeechManager
 import com.robin.app.speech.ModelDownloadManager
+import com.robin.app.speech.SpeechModel
+import com.robin.app.speech.ModelState
+import com.robin.app.speech.DownloadStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,8 +35,15 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
 import java.io.InputStream
 import java.util.Locale
+
+data class PendingAudioRetry(
+    val file: File,
+    val durationSecs: Long,
+    val language: String
+)
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val TAG = "MainViewModel"
@@ -56,7 +73,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // Config & Preferences States
     val currentLanguage = MutableStateFlow("es") // "es", "en", "pt", "fr", "de"
-    // Only real available engines can be active; default to android_stt
     val chosenEngine = MutableStateFlow("android_stt") // "android_stt", "whisper_api", "gemini_cloud", "vosk", "whisper_cpp"
     val chosenTtsEngine = MutableStateFlow("android") // "android", "piper"
     val isDarkMode = MutableStateFlow(false)
@@ -66,16 +82,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val whisperApiKey = MutableStateFlow("")
     val geminiApiKey = MutableStateFlow("")
     val whisperApiEndpoint = MutableStateFlow("https://api.openai.com/v1/audio/transcriptions")
+    val sttModelName = MutableStateFlow("whisper-1")
     val ttsModelName = MutableStateFlow("tts-1")
     val saveImeFloatingHistory = MutableStateFlow(true)
 
     // SecureStorage instance for AES-256-GCM Keystore encrypted storage
     private val secureStorage = com.robin.app.data.SecureStorage(application)
 
+    // Speech-to-Text Engines (Polymorphic SttEngine architecture)
+    val voskEngine: VoskEngine = VoskEngine(application)
+    val whisperLocalEngine: com.robin.app.speech.engines.WhisperLocalEngine = com.robin.app.speech.engines.WhisperLocalEngine(application)
+    val androidSttEngine: AndroidSttEngine by lazy { AndroidSttEngine(speechManager) }
+    val whisperApiEngine: WhisperApiEngine by lazy {
+        WhisperApiEngine(
+            apiKeyProvider = { whisperApiKey.value },
+            endpointProvider = { whisperApiEndpoint.value },
+            modelNameProvider = { sttModelName.value },
+            isNetworkAvailableProvider = { isNetworkAvailable() }
+        )
+    }
+    val geminiSttEngine: GeminiSttEngine by lazy {
+        GeminiSttEngine(
+            apiKeyProvider = { geminiApiKey.value },
+            isNetworkAvailableProvider = { isNetworkAvailable() }
+        )
+    }
+
+    // Text-to-Speech Engines
+    val piperEngine: com.robin.app.tts.PiperEngine = com.robin.app.tts.PiperEngine(application)
+    val isPiperGenerating: StateFlow<Boolean> = piperEngine.isGenerating
+    val isPiperPlaying: StateFlow<Boolean> = piperEngine.isPlaying
+    val lastGeneratedPiperFile: StateFlow<File?> = piperEngine.lastGeneratedAudioFile
+
+    private val enginesMap: Map<String, SttEngine> by lazy {
+        mapOf(
+            "android_stt" to androidSttEngine,
+            "vosk" to voskEngine,
+            "whisper_cpp" to whisperLocalEngine,
+            "whisper_api" to whisperApiEngine,
+            "gemini_cloud" to geminiSttEngine
+        )
+    }
+
+    fun getActiveSttEngine(): SttEngine {
+        return enginesMap[chosenEngine.value] ?: androidSttEngine
+    }
+
+    fun setChosenEngine(newEngineKey: String) {
+        if (chosenEngine.value == "vosk" && newEngineKey != "vosk") {
+            voskEngine.release()
+        }
+        if (chosenEngine.value == "whisper_cpp" && newEngineKey != "whisper_cpp") {
+            whisperLocalEngine.release()
+        }
+        chosenEngine.value = newEngineKey
+    }
+
     // On-demand Models Download Status Flow
     val isVoskDownloaded = MutableStateFlow(false)
     val isWhisperDownloaded = MutableStateFlow(false)
     val isPiperDownloaded = MutableStateFlow(false)
+
+    // Speech Models Catalog & Download States (Phase 5)
+    val downloadWifiOnly = MutableStateFlow(false)
+    val speechModels = MutableStateFlow<List<SpeechModel>>(emptyList())
+    private val _modelStatesMap = MutableStateFlow<Map<String, ModelState>>(emptyMap())
+    val modelStatesMap: StateFlow<Map<String, ModelState>> = _modelStatesMap.asStateFlow()
+    val totalModelsStorageBytes = MutableStateFlow(0L)
 
     // UI Loading & feedback transitions
     private val _progressBar = MutableStateFlow<Float?>(null)
@@ -90,6 +163,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _currentTtsPitch = MutableStateFlow(1.0f)
     val currentTtsPitch = _currentTtsPitch.asStateFlow()
 
+    // Connection test status
+    private val _testConnectionResult = MutableStateFlow<String?>(null)
+    val testConnectionResult = _testConnectionResult.asStateFlow()
+
+    private val _isTestingConnection = MutableStateFlow(false)
+    val isTestingConnection = _isTestingConnection.asStateFlow()
+
+    // Pending audio retry state for failed Whisper API calls
+    private val _pendingRetry = MutableStateFlow<PendingAudioRetry?>(null)
+    val pendingRetry: StateFlow<PendingAudioRetry?> = _pendingRetry.asStateFlow()
+
     // App Statistics Tracker
     val totalTranscriptions = MutableStateFlow(0)
     val totalSecondsProcessed = MutableStateFlow(0L)
@@ -98,7 +182,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Timestamp when recording began for exact real duration
     private var recordStartTime: Long = 0L
 
-    private fun isNetworkAvailable(): Boolean {
+    fun getCalculatedDurationSecs(): Long {
+        return if (recordStartTime > 0L) {
+            ((System.currentTimeMillis() - recordStartTime) / 1000).coerceAtLeast(1)
+        } else {
+            1L
+        }
+    }
+
+    fun isNetworkAvailable(): Boolean {
         val connectivityManager = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         if (connectivityManager != null) {
             val capabilities = connectivityManager.getNetworkCapabilities(connectivityManager.activeNetwork)
@@ -111,32 +203,90 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return false
     }
 
+    private fun initModelObservers(catalog: List<SpeechModel>) {
+        catalog.forEach { model ->
+            viewModelScope.launch {
+                ModelDownloadManager.getModelStateFlow(getApplication(), model.id).collect { state ->
+                    val current = _modelStatesMap.value.toMutableMap()
+                    current[model.id] = state
+                    _modelStatesMap.value = current
+                    checkModelStatuses()
+                    totalModelsStorageBytes.value = ModelDownloadManager.getTotalModelsStorageBytes(getApplication())
+                }
+            }
+        }
+    }
+
+    fun setDownloadWifiOnly(enabled: Boolean) {
+        downloadWifiOnly.value = enabled
+        val app = getApplication<Application>()
+        app.getSharedPreferences("robin_settings", Context.MODE_PRIVATE)
+            .edit().putBoolean("download_wifi_only", enabled).apply()
+    }
+
     fun checkModelStatuses() {
         val app = getApplication<Application>()
-        isVoskDownloaded.value = ModelDownloadManager.isModelDownloaded(app, ModelDownloadManager.VOSK)
-        isWhisperDownloaded.value = ModelDownloadManager.isModelDownloaded(app, ModelDownloadManager.WHISPER)
-        isPiperDownloaded.value = ModelDownloadManager.isModelDownloaded(app, ModelDownloadManager.PIPER)
+        isVoskDownloaded.value = ModelDownloadManager.isModelDownloaded(app, "vosk_es") || ModelDownloadManager.isModelDownloaded(app, "vosk_en")
+        isWhisperDownloaded.value = ModelDownloadManager.isModelDownloaded(app, ModelDownloadManager.WHISPER_TINY)
+        isPiperDownloaded.value = ModelDownloadManager.isModelDownloaded(app, ModelDownloadManager.PIPER_ES) || ModelDownloadManager.isModelDownloaded(app, ModelDownloadManager.PIPER_EN)
     }
 
     fun downloadModel(modelId: String) {
         val app = getApplication<Application>()
-        _statusLabel.value = if (uiLanguage.value == "en") "Unavailable" else "No disponible"
-        speechManager.setError(
-            if (uiLanguage.value == "en")
-                "Model downloading is disabled until Phase 5. Mock downloads were removed."
+        val catalog = speechModels.value
+        val model = catalog.firstOrNull { it.id == modelId }
+        if (model == null || !model.available || model.url.isBlank()) {
+            val name = model?.name ?: modelId
+            val msg = if (uiLanguage.value == "en")
+                "Model '$name' is not available yet (scheduled for Phase 7)."
             else
-                "Descargas desactivadas hasta la Fase 5. Se eliminaron las descargas falsas."
-        )
-        ModelDownloadManager.downloadModel(app, modelId) {
-            checkModelStatuses()
+                "El modelo '$name' no está disponible todavía (se definirá en la Fase 7)."
+            speechManager.setError(msg)
+            return
         }
+
+        ModelDownloadManager.downloadModel(app, modelId, downloadWifiOnly.value)
+        _statusLabel.value = if (uiLanguage.value == "en") "Downloading..." else "Descargando..."
+    }
+
+    fun cancelDownload(modelId: String) {
+        val app = getApplication<Application>()
+        ModelDownloadManager.cancelDownload(app, modelId)
+        _statusLabel.value = if (uiLanguage.value == "en") "Cancelled" else "Cancelado"
     }
 
     fun deleteModel(modelId: String) {
         val app = getApplication<Application>()
         ModelDownloadManager.deleteModel(app, modelId)
         checkModelStatuses()
-        _statusLabel.value = "Modelo borrado"
+        totalModelsStorageBytes.value = ModelDownloadManager.getTotalModelsStorageBytes(app)
+        _statusLabel.value = if (uiLanguage.value == "en") "Model deleted" else "Modelo borrado"
+    }
+
+    /**
+     * Cleans up stale WAV files from cacheDir/recordings that are older than 24 hours.
+     */
+    private fun cleanupStaleRecordings() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val recordingsDir = File(getApplication<Application>().cacheDir, "recordings")
+                if (recordingsDir.exists() && recordingsDir.isDirectory) {
+                    val oneDayAgo = System.currentTimeMillis() - (24 * 60 * 60 * 1000L)
+                    recordingsDir.listFiles()?.forEach { file ->
+                        if (file.isFile && file.name.endsWith(".wav", ignoreCase = true)) {
+                            // Don't delete if currently waiting as pending retry
+                            val isPending = _pendingRetry.value?.file?.absolutePath == file.absolutePath
+                            if (!isPending && file.lastModified() < oneDayAgo) {
+                                file.delete()
+                                Log.d(TAG, "Deleted stale cached recording: ${file.name}")
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Error cleaning up stale recordings", e)
+            }
+        }
     }
 
     init {
@@ -148,6 +298,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val prefs = application.getSharedPreferences("robin_settings", Context.MODE_PRIVATE)
         uiLanguage.value = prefs.getString("ui_language", "es") ?: "es"
         whisperApiEndpoint.value = prefs.getString("whisper_api_endpoint", "https://api.openai.com/v1/audio/transcriptions") ?: "https://api.openai.com/v1/audio/transcriptions"
+        sttModelName.value = prefs.getString("stt_model_name", "whisper-1") ?: "whisper-1"
         ttsModelName.value = prefs.getString("tts_model_name", "tts-1") ?: "tts-1"
         isDarkMode.value = prefs.getBoolean("is_dark_mode", false)
         saveImeFloatingHistory.value = prefs.getBoolean("save_ime_floating_history", true)
@@ -179,12 +330,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Listen for real SpeechManager results (RULE 6: Save directly on onResults callback)
         viewModelScope.launch {
             speechManager.finalResultFlow.collect { finalText ->
-                if (finalText.isNotBlank() && finalText != "Listo para hablar..." && finalText != "Escuchando...") {
-                    val durationSecs = if (recordStartTime > 0L) {
-                        ((System.currentTimeMillis() - recordStartTime) / 1000).coerceAtLeast(1)
-                    } else {
-                        1L
-                    }
+                if (chosenEngine.value == "android_stt" && finalText.isNotBlank() && finalText != "Listo para hablar..." && finalText != "Escuchando...") {
+                    val durationSecs = getCalculatedDurationSecs()
                     val engineName = speechManager.getEngineDisplayName(uiLanguage.value)
                     saveTranscription(finalText, engineName, durationSecs)
                     _statusLabel.value = "Listo"
@@ -217,6 +364,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         checkModelStatuses()
+        downloadWifiOnly.value = prefs.getBoolean("download_wifi_only", false)
+        val catalog = ModelDownloadManager.loadCatalog(application)
+        speechModels.value = catalog
+        initModelObservers(catalog)
+        totalModelsStorageBytes.value = ModelDownloadManager.getTotalModelsStorageBytes(application)
+
+        cleanupStaleRecordings()
     }
 
     fun getSpeechEngineDisplayName(): String {
@@ -267,6 +421,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .edit().putString("whisper_api_endpoint", trimmed).apply()
     }
 
+    fun setSttModelName(modelName: String) {
+        val trimmed = modelName.trim()
+        sttModelName.value = trimmed
+        val app = getApplication<Application>()
+        app.getSharedPreferences("robin_settings", Context.MODE_PRIVATE)
+            .edit().putString("stt_model_name", trimmed).apply()
+    }
+
     fun setTtsModelName(modelName: String) {
         val trimmed = modelName.trim()
         ttsModelName.value = trimmed
@@ -301,28 +463,216 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun clearError() {
+        speechManager.setError(null)
+    }
+
+    fun discardPendingAudio() {
+        val pending = _pendingRetry.value
+        if (pending != null) {
+            try {
+                if (pending.file.exists()) {
+                    pending.file.delete()
+                }
+            } catch (_: Exception) {}
+            _pendingRetry.value = null
+            speechManager.setError(null)
+            _statusLabel.value = "Inactivo"
+        }
+    }
+
+    fun retryPendingWhisperApi() {
+        val pending = _pendingRetry.value ?: return
+        _statusLabel.value = if (uiLanguage.value == "en") "Calling Whisper API..." else "Llamando Whisper API..."
+        viewModelScope.launch {
+            val result = whisperApiEngine.transcribe(pending.file, pending.language)
+            result.onSuccess { transcribedText ->
+                _pendingRetry.value = null
+                saveTranscription(transcribedText, whisperApiEngine.displayName, pending.durationSecs)
+                _statusLabel.value = if (uiLanguage.value == "en") "Done" else "Listo"
+                speechManager.setLiveTranscript(transcribedText)
+                speechManager.setError(null)
+                try {
+                    if (pending.file.exists()) {
+                        pending.file.delete()
+                        Log.d(TAG, "Cleaned up transcribed WAV: ${pending.file.name}")
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not delete audio file", e)
+                }
+            }.onFailure { ex ->
+                val errorMsg = if (ex is WhisperApiException) {
+                    if (uiLanguage.value == "en") ex.messageEn else ex.messageEs
+                } else {
+                    ex.localizedMessage ?: "Error Whisper API"
+                }
+                _statusLabel.value = "Error API"
+                speechManager.setError(errorMsg)
+            }
+        }
+    }
+
+    /**
+     * Tests the Whisper API connection by sending 1 second of silent audio.
+     */
+    fun testWhisperApiConnection() {
+        val key = whisperApiKey.value
+        if (key.isBlank()) {
+            _testConnectionResult.value = if (uiLanguage.value == "en")
+                "Error: Please configure your API Key first."
+            else
+                "Error: Configura tu clave de API primero."
+            return
+        }
+
+        if (!WhisperApiClient.validateEndpoint(whisperApiEndpoint.value)) {
+            _testConnectionResult.value = if (uiLanguage.value == "en")
+                "Error: Endpoint must use HTTPS (HTTP only permitted for localhost/private IP)."
+            else
+                "Error: El endpoint debe usar HTTPS (HTTP solo permitido para localhost/IP privada)."
+            return
+        }
+
+        if (!isNetworkAvailable()) {
+            _testConnectionResult.value = if (uiLanguage.value == "en")
+                "Error: No Internet connection."
+            else
+                "Error: Sin conexión a Internet."
+            return
+        }
+
+        _isTestingConnection.value = true
+        _testConnectionResult.value = null
+
+        viewModelScope.launch {
+            val result = WhisperApiClient.testConnection(
+                apiKey = key,
+                endpointUrl = whisperApiEndpoint.value,
+                model = sttModelName.value
+            )
+            _isTestingConnection.value = false
+            result.onSuccess { (code, body) ->
+                _testConnectionResult.value = if (code in 200..299) {
+                    if (uiLanguage.value == "en")
+                        "Success (HTTP $code): Connection verified!"
+                    else
+                        "Éxito (HTTP $code): ¡Conexión verificada!"
+                } else {
+                    "HTTP $code: ${body.take(120)}"
+                }
+            }.onFailure { ex ->
+                val msg = if (ex is WhisperApiException) {
+                    if (uiLanguage.value == "en") ex.messageEn else ex.messageEs
+                } else {
+                    ex.localizedMessage ?: "Error de conexión"
+                }
+                _testConnectionResult.value = "Error: $msg"
+            }
+        }
+    }
+
     // Start STT / Recording Voice
     fun startRecording() {
         pushedToLog("Iniciando grabación...")
-        val engine = chosenEngine.value
+        val engine = getActiveSttEngine()
+        val lang = currentLanguage.value
+        val app = getApplication<Application>()
 
-        if (engine == "vosk" || engine == "whisper_cpp") {
-            val msg = if (uiLanguage.value == "en")
-                "Engine not available yet (requires Phase 3/4 integration)"
-            else
-                "Motor no disponible todavía (requiere integración en Fases 3/4)"
+        if (!engine.isAvailable(app, lang)) {
+            val msg = when (engine.id) {
+                "whisper_cpp" -> {
+                    if (uiLanguage.value == "en")
+                        "Whisper Tiny model is not installed. Please download it in Settings."
+                    else
+                        "El modelo Whisper Tiny no está instalado. Por favor descárgalo en Ajustes."
+                }
+                "vosk" -> {
+                    val modelId = if (lang.equals("en", ignoreCase = true)) "vosk_en" else "vosk_es"
+                    if (uiLanguage.value == "en")
+                        "Vosk model for language '$lang' ($modelId) is not installed. Please download it."
+                    else
+                        "El modelo de Vosk para el idioma '$lang' ($modelId) no está instalado. Por favor descárgalo."
+                }
+                "whisper_api" -> {
+                    if (whisperApiKey.value.isBlank() || whisperApiKey.value == "YOUR_API_KEY") {
+                        if (uiLanguage.value == "en") "Please configure your OpenAI Whisper API key in Settings."
+                        else "Configura tu clave de API de OpenAI Whisper en Ajustes."
+                    } else {
+                        if (uiLanguage.value == "en") "No Internet connection for Whisper API. Switch to Android STT or connect to network."
+                        else "Sin conexión a Internet para Whisper API. Cambia a Android STT o conéctate a una red."
+                    }
+                }
+                "gemini_cloud" -> {
+                    if (geminiApiKey.value.isBlank() || geminiApiKey.value == "MY_GEMINI_API_KEY") {
+                        if (uiLanguage.value == "en") "Please configure your Gemini API key in Settings."
+                        else "Configura tu clave de API de Gemini en Ajustes."
+                    } else {
+                        if (uiLanguage.value == "en") "No Internet connection for Gemini Cloud."
+                        else "Sin conexión a Internet para Gemini Cloud."
+                    }
+                }
+                else -> {
+                    if (uiLanguage.value == "en") "Engine '${engine.displayName}' is not available."
+                    else "El motor '${engine.displayName}' no está disponible."
+                }
+            }
             _statusLabel.value = if (uiLanguage.value == "en") "Not available" else "No disponible"
             speechManager.setError(msg)
             return
         }
 
         recordStartTime = System.currentTimeMillis()
+        speechManager.setError(null)
 
-        if (engine == "android_stt") {
-            _statusLabel.value = "Escuchando..."
-            speechManager.startListening(currentLanguage.value)
-        } else if (engine == "whisper_api" || engine == "gemini_cloud") {
-            // Use real AudioRecorder to capture real microphone audio
+        if (engine.supportsStreaming()) {
+            if (engine.id == "android_stt") {
+                _statusLabel.value = if (uiLanguage.value == "en") "Listening..." else "Escuchando..."
+                engine.startStreaming(
+                    context = app,
+                    lang = lang,
+                    onPartialResult = { partial ->
+                        speechManager.setLiveTranscript(partial)
+                    },
+                    onFinalResult = { finalText ->
+                        saveTranscription(finalText, engine.displayName, getCalculatedDurationSecs())
+                    },
+                    onError = { err ->
+                        _statusLabel.value = "Error STT"
+                        speechManager.setError(err)
+                    }
+                )
+            } else if (engine.id == "vosk") {
+                audioRecorder.pcmCallback = { buffer, readSize ->
+                    engine.onPcmBuffer(buffer, readSize)
+                }
+                val recordResult = audioRecorder.start()
+                if (recordResult.isFailure) {
+                    audioRecorder.pcmCallback = null
+                    val err = recordResult.exceptionOrNull()?.message ?: "Error al acceder al micrófono"
+                    _statusLabel.value = "Error micro"
+                    speechManager.setError(err)
+                    return
+                }
+                _statusLabel.value = if (uiLanguage.value == "en") "Listening (Vosk Offline)..." else "Escuchando (Vosk Offline)..."
+                engine.startStreaming(
+                    context = app,
+                    lang = lang,
+                    onPartialResult = { partial ->
+                        speechManager.setLiveTranscript(partial)
+                    },
+                    onFinalResult = { finalText ->
+                        if (finalText.isNotBlank()) {
+                            saveTranscription(finalText, "Vosk (Offline)", getCalculatedDurationSecs())
+                        }
+                    },
+                    onError = { err ->
+                        _statusLabel.value = "Error Vosk"
+                        speechManager.setError(err)
+                    }
+                )
+            }
+        } else {
+            audioRecorder.pcmCallback = null
             val recordResult = audioRecorder.start()
             if (recordResult.isFailure) {
                 val err = recordResult.exceptionOrNull()?.message ?: "Error al acceder al micrófono"
@@ -330,145 +680,71 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 speechManager.setError(err)
                 return
             }
-            _statusLabel.value = "Grabando audio..."
+            _statusLabel.value = if (uiLanguage.value == "en") "Recording audio..." else "Grabando audio..."
         }
     }
 
     // Stop STT / Finish voice recording
     fun stopRecording() {
         pushedToLog("Deteniendo grabación...")
-        val engine = chosenEngine.value
+        val engine = getActiveSttEngine()
+        val durationSecs = getCalculatedDurationSecs()
 
-        if (engine == "android_stt") {
-            speechManager.stopListening()
-            _statusLabel.value = "Procesando..."
-            // The result will be saved in the finalResultFlow collector without fake delays
-        } else if (engine == "whisper_api") {
-            val recordedFile = audioRecorder.stop()
-            val durationSecs = if (recordStartTime > 0L) {
-                ((System.currentTimeMillis() - recordStartTime) / 1000).coerceAtLeast(1)
+        if (engine.supportsStreaming()) {
+            _statusLabel.value = if (uiLanguage.value == "en") "Processing..." else "Procesando..."
+            if (engine.id == "vosk") {
+                val recordedWav = audioRecorder.stop()
+                audioRecorder.pcmCallback = null
+                engine.stopStreaming()
+                try {
+                    if (recordedWav != null && recordedWav.exists()) {
+                        recordedWav.delete()
+                    }
+                } catch (_: Exception) {}
+                _statusLabel.value = if (uiLanguage.value == "en") "Done" else "Listo"
             } else {
-                1L
+                engine.stopStreaming()
             }
-
-            val key = whisperApiKey.value
-            if (key.isBlank() || key == "YOUR_API_KEY") {
-                _statusLabel.value = if (uiLanguage.value == "en") "API Key missing" else "Falta API Key"
-                speechManager.setError(
-                    if (uiLanguage.value == "en")
-                        "Please configure your OpenAI Whisper API key in Settings."
-                    else
-                        "Configura tu clave de API de OpenAI Whisper en Ajustes."
-                )
-                return
-            }
-
-            if (!isNetworkAvailable()) {
-                _statusLabel.value = if (uiLanguage.value == "en") "No Connection" else "Sin Conexión"
-                speechManager.setError(
-                    if (uiLanguage.value == "en") "No Internet connection." else "Sin conexión a Internet."
-                )
-                return
-            }
+        } else {
+            val recordedFile = audioRecorder.stop()
+            audioRecorder.pcmCallback = null
 
             if (recordedFile == null || !recordedFile.exists() || recordedFile.length() <= 44) {
-                _statusLabel.value = "Audio vacío"
-                speechManager.setError("No se capturó audio suficiente.")
+                _statusLabel.value = if (uiLanguage.value == "en") "Empty audio" else "Audio vacío"
+                speechManager.setError(if (uiLanguage.value == "en") "No audio captured." else "No se capturó audio suficiente.")
                 return
             }
 
-            _statusLabel.value = "Llamando Whisper API..."
-            viewModelScope.launch(Dispatchers.IO) {
-                try {
-                    val urlObj = java.net.URL(whisperApiEndpoint.value)
-                    val conn = urlObj.openConnection() as java.net.HttpURLConnection
-                    conn.requestMethod = "POST"
-                    conn.setRequestProperty("Authorization", "Bearer $key")
-                    conn.connectTimeout = 15000
-                    conn.readTimeout = 15000
-                    conn.doOutput = true
+            val lang = currentLanguage.value
+            _statusLabel.value = if (uiLanguage.value == "en") "Transcribing with ${engine.displayName}..." else "Transcribiendo con ${engine.displayName}..."
 
-                    val boundary = "----Boundary" + System.currentTimeMillis()
-                    conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-
-                    val out = conn.outputStream
-                    out.write("--$boundary\r\n".toByteArray())
-                    out.write("Content-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n".toByteArray())
-                    out.write("--$boundary\r\n".toByteArray())
-                    out.write("Content-Disposition: form-data; name=\"file\"; filename=\"${recordedFile.name}\"\r\n".toByteArray())
-                    out.write("Content-Type: audio/wav\r\n\r\n".toByteArray())
-
-                    recordedFile.inputStream().use { it.copyTo(out) }
-
-                    out.write("\r\n--$boundary--\r\n".toByteArray())
-                    out.flush()
-                    out.close()
-
-                    val responseCode = conn.responseCode
-                    if (responseCode in 200..299) {
-                        val responseText = conn.inputStream.bufferedReader().use { it.readText() }
-                        val finalTranscribed = if (responseText.contains("\"text\"")) {
-                            responseText.substringAfter("\"text\":\"").substringBefore("\"")
-                        } else {
-                            responseText
-                        }
-                        viewModelScope.launch(Dispatchers.Main) {
-                            saveTranscription(finalTranscribed, "Whisper API", durationSecs)
-                            _statusLabel.value = "Listo"
-                        }
-                    } else {
-                        val errMsg = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $responseCode"
-                        throw Exception(errMsg)
-                    }
-                } catch (e: Exception) {
-                    Log.e("MainViewModel", "Whisper API failed", e)
-                    viewModelScope.launch(Dispatchers.Main) {
-                        _statusLabel.value = "Error API"
-                        speechManager.setError("Error Whisper API: ${e.message}")
-                    }
-                }
-            }
-        } else if (engine == "gemini_cloud") {
-            audioRecorder.stop()
-            val durationSecs = if (recordStartTime > 0L) {
-                ((System.currentTimeMillis() - recordStartTime) / 1000).coerceAtLeast(1)
-            } else {
-                1L
-            }
-
-            val key = geminiApiKey.value
-            if (key.isBlank() || key == "MY_GEMINI_API_KEY") {
-                _statusLabel.value = if (uiLanguage.value == "en") "Gemini Key missing" else "Falta Gemini Key"
-                speechManager.setError(
-                    if (uiLanguage.value == "en")
-                        "Please configure your Gemini API key in Settings."
-                    else
-                        "Configura tu clave de API de Gemini en Ajustes."
-                )
-                return
-            }
-
-            if (!isNetworkAvailable()) {
-                _statusLabel.value = if (uiLanguage.value == "en") "No Connection" else "Sin Conexión"
-                speechManager.setError(
-                    if (uiLanguage.value == "en") "No Internet connection." else "Sin conexión a Internet."
-                )
-                return
-            }
-
-            _statusLabel.value = "Enviando a Gemini Cloud..."
             viewModelScope.launch {
-                val result = GeminiClient.processTextWithGemini(
-                    prompt = "Procesa esta petición de audio y responde con el texto transcribido de manera concisa.",
-                    apiKey = key
-                )
-                result.onSuccess { transcribed ->
-                    saveTranscription(transcribed, "Gemini Speech Cloud", durationSecs)
-                    _statusLabel.value = "Listo"
-                }.onFailure { exception ->
-                    Log.e(TAG, "Gemini processing failed", exception)
-                    _statusLabel.value = "Error Gemini"
-                    speechManager.setError("Error Gemini: ${exception.message}")
+                val result = engine.transcribe(recordedFile, lang)
+                result.onSuccess { transcribedText ->
+                    _pendingRetry.value = null
+                    saveTranscription(transcribedText, engine.displayName, durationSecs)
+                    _statusLabel.value = if (uiLanguage.value == "en") "Done" else "Listo"
+                    speechManager.setLiveTranscript(transcribedText)
+                    speechManager.setError(null)
+                    try {
+                        if (recordedFile.exists()) {
+                            recordedFile.delete()
+                            Log.d(TAG, "Cleaned up transcribed WAV: ${recordedFile.name}")
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Could not delete transcribed audio file", e)
+                    }
+                }.onFailure { ex ->
+                    val errorMsg = if (ex is WhisperApiException) {
+                        if (uiLanguage.value == "en") ex.messageEn else ex.messageEs
+                    } else {
+                        ex.localizedMessage ?: "Error en transcripción"
+                    }
+                    _statusLabel.value = "Error STT"
+                    speechManager.setError(errorMsg)
+                    if (engine.id == "whisper_api") {
+                        _pendingRetry.value = PendingAudioRetry(recordedFile, durationSecs, lang)
+                    }
                 }
             }
         }
@@ -479,17 +755,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (text.isBlank()) return
 
         if (chosenTtsEngine.value == "piper") {
-            _statusLabel.value = if (uiLanguage.value == "en") "Not available" else "No disponible"
-            speechManager.setError(
-                if (uiLanguage.value == "en")
-                    "Piper TTS is not available yet (requires ONNX runtime integration in Phase 4)."
+            val lang = currentLanguage.value
+            val isAvail = piperEngine.isAvailable(lang)
+            if (!isAvail) {
+                val modelId = piperEngine.getModelIdForLanguage(lang)
+                val msg = if (uiLanguage.value == "en")
+                    "Piper voice for '$lang' ($modelId) is not installed. Please download it."
                 else
-                    "Piper TTS no disponible todavía (requiere integración del runtime ONNX en Fase 4)."
-            )
+                    "La voz de Piper para '$lang' ($modelId) no está instalada. Por favor descárgala."
+                _statusLabel.value = if (uiLanguage.value == "en") "Model missing" else "Falta modelo"
+                speechManager.setError(msg)
+                return
+            }
+
+            viewModelScope.launch {
+                _statusLabel.value = if (uiLanguage.value == "en") "Generating..." else "Generando..."
+                val result = piperEngine.speak(text, lang, _currentTtsSpeechRate.value)
+                result.onSuccess {
+                    _statusLabel.value = if (uiLanguage.value == "en") "Playing Piper..." else "Reproduciendo Piper..."
+                }.onFailure { ex ->
+                    Log.e(TAG, "Piper synthesis failed", ex)
+                    _statusLabel.value = "Error Piper"
+                    speechManager.setError(ex.localizedMessage ?: "Error al sintetizar con Piper")
+                }
+            }
             return
         }
 
-        // Android TTS (Real)
         val systemTts = tts
         if (systemTts == null || !_ttsInitialized.value) {
             _statusLabel.value = "TTS no listo"
@@ -523,7 +815,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Handles processing files imported from external storage
+    fun shareExportedPiperAudio(context: Context) {
+        val file = lastGeneratedPiperFile.value
+        if (file != null && file.exists()) {
+            piperEngine.shareAudio(context, file)
+        } else {
+            val msg = if (uiLanguage.value == "en")
+                "No generated Piper audio available to export. Synthesize speech first."
+            else
+                "No hay audio de Piper generado para exportar. Sintetiza primero."
+            speechManager.setError(msg)
+        }
+    }
+
     fun processImportedFile(inputStream: InputStream, filename: String) {
         val lowerName = filename.lowercase()
         val isText = lowerName.endsWith(".txt")
@@ -533,12 +837,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 lowerName.endsWith(".flac")
 
         if (isAudioOrVideo) {
-            val msg = if (uiLanguage.value == "en")
-                "File transcription will be available in a later phase"
-            else
-                "Transcripción de archivos disponible en una fase posterior"
-            speechManager.setError(msg)
-            _statusLabel.value = if (uiLanguage.value == "en") "Phase pending" else "Fase posterior"
+            val app = getApplication<Application>()
+            val engine = getActiveSttEngine()
+            val lang = currentLanguage.value
+            _statusLabel.value = if (uiLanguage.value == "en") "Transcribing file..." else "Transcribiendo archivo..."
+
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val tempAudio = File(app.cacheDir, "recordings/imported_${System.currentTimeMillis()}_$filename")
+                    tempAudio.parentFile?.mkdirs()
+                    inputStream.use { input ->
+                        tempAudio.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    val result = engine.transcribe(tempAudio, lang)
+                    result.onSuccess { text ->
+                        saveTranscription(text, engine.displayName, 1L)
+                        speechManager.setLiveTranscript(text)
+                        _statusLabel.value = if (uiLanguage.value == "en") "File transcribed" else "Archivo transcrito"
+                        try {
+                            if (tempAudio.exists()) tempAudio.delete()
+                        } catch (_: Exception) {}
+                    }.onFailure { ex ->
+                        speechManager.setError(ex.localizedMessage ?: "Error transcribiendo archivo")
+                        _statusLabel.value = "Error"
+                    }
+                } catch (e: Exception) {
+                    speechManager.setError("Error importando archivo: ${e.message}")
+                    _statusLabel.value = "Error"
+                }
+            }
             return
         }
 
@@ -553,7 +882,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        // Unknown format
         val msg = if (uiLanguage.value == "en")
             "Unsupported file format. Please use .txt or audio."
         else
@@ -580,6 +908,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        voskEngine.release()
+        whisperLocalEngine.release()
+        piperEngine.release()
         speechManager.destroy()
         audioRecorder.cancel()
         try {

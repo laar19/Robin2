@@ -19,8 +19,10 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.robin.app.RobinApplication
 import com.robin.app.data.AppDatabase
 import com.robin.app.data.TranscriptionItem
+import com.robin.app.data.TranscriptionRepository
 import com.robin.app.speech.OnDeviceSpeechRecognizerHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -387,17 +389,19 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
 
         serviceScope.launch {
             try {
-                val db = AppDatabase.getDatabase(applicationContext)
-                db.transcriptionDao().insertTranscription(
+                val repo = (application as? RobinApplication)?.container?.transcriptionRepository
+                    ?: AppDatabase.getDatabase(applicationContext).let { TranscriptionRepository(it.transcriptionDao()) }
+                repo.insert(
                     TranscriptionItem(
                         text = text.trim(),
                         timestamp = System.currentTimeMillis(),
                         engine = "Teclado IME",
                         durationSecs = durationSecs,
-                        isFavorite = false
+                        isFavorite = false,
+                        source = "ime"
                     )
                 )
-                Log.d(TAG, "Transcription saved successfully from IME Keyboard")
+                Log.d(TAG, "Transcription saved successfully from IME Keyboard via container")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed saving transcription to Room", e)
             }

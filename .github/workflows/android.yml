@@ -1,0 +1,141 @@
+name: Android CI & Release
+
+on:
+  push:
+    branches: [ main, master ]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+jobs:
+  build_and_test:
+    name: Lint, Unit Tests & Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Cache sherpa-onnx AAR
+        id: cache-sherpa
+        uses: actions/cache@v4
+        with:
+          path: app/libs/sherpa-onnx-2.0.1.aar
+          key: sherpa-onnx-aar-2.0.1
+
+      - name: Download sherpa-onnx AAR if missing
+        if: steps.cache-sherpa.outputs.cache-hit != 'true'
+        run: |
+          if [ ! -f app/libs/sherpa-onnx-2.0.1.aar ]; then
+            mkdir -p app/libs
+            curl -L -f -o app/libs/sherpa-onnx-2.0.1.aar \
+              https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-2.0.1.aar
+          fi
+
+      - name: Set up Gradle & Cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run Lint, Unit Tests & Assemble Debug APK
+        run: ./gradlew lint testDebugUnitTest assembleDebug
+
+      - name: Upload Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: robin-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+
+  release:
+    name: Signed Release APK & GitHub Release
+    needs: build_and_test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
+    steps:
+      - name: Check if Keystore Secrets Exist
+        id: check_secrets
+        shell: bash
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+            echo "Keystore secrets not configured; skipping signed release build."
+          fi
+
+      - name: Checkout repository
+        if: steps.check_secrets.outputs.has_keystore == 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        if: steps.check_secrets.outputs.has_keystore == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Restore sherpa-onnx AAR
+        if: steps.check_secrets.outputs.has_keystore == 'true'
+        id: cache-sherpa-rel
+        uses: actions/cache@v4
+        with:
+          path: app/libs/sherpa-onnx-2.0.1.aar
+          key: sherpa-onnx-aar-2.0.1
+
+      - name: Download sherpa-onnx AAR if missing
+        if: steps.check_secrets.outputs.has_keystore == 'true' && steps.cache-sherpa-rel.outputs.cache-hit != 'true'
+        run: |
+          if [ ! -f app/libs/sherpa-onnx-2.0.1.aar ]; then
+            mkdir -p app/libs
+            curl -L -f -o app/libs/sherpa-onnx-2.0.1.aar \
+              https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-2.0.1.aar
+          fi
+
+      - name: Set up Gradle & Cache
+        if: steps.check_secrets.outputs.has_keystore == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode Release Keystore & Build Signed Release
+        if: steps.check_secrets.outputs.has_keystore == 'true'
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > "${{ github.workspace }}/release-keystore.jks"
+          export KEYSTORE_PATH="${{ github.workspace }}/release-keystore.jks"
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+      - name: Clean up Release Keystore
+        if: always() && steps.check_secrets.outputs.has_keystore == 'true'
+        run: rm -f "${{ github.workspace }}/release-keystore.jks"
+
+      - name: Create GitHub Release
+        if: steps.check_secrets.outputs.has_keystore == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            app/build/outputs/apk/release/*.apk

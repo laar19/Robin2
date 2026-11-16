@@ -119,15 +119,22 @@ object WhisperApiClient {
      * Must be https:// unless localhost/10.0.2.2/private local IPs (RFC 1918).
      */
     fun validateEndpoint(endpointUrl: String): Boolean {
-        val uri = try {
-            Uri.parse(endpointUrl)
+        val trimmed = endpointUrl.trim()
+        val (scheme, host) = try {
+            val parsed = java.net.URI(trimmed)
+            Pair(parsed.scheme?.lowercase(), parsed.host?.lowercase())
         } catch (_: Exception) {
-            return false
+            try {
+                val uri = Uri.parse(trimmed)
+                Pair(uri.scheme?.lowercase(), uri.host?.lowercase())
+            } catch (_: Exception) {
+                return false
+            }
         }
-        val scheme = uri.scheme?.lowercase() ?: return false
+
         if (scheme == "https") return true
         if (scheme == "http") {
-            val host = uri.host?.lowercase() ?: return false
+            if (host == null) return false
             return isLocalOrPrivateHost(host)
         }
         return false

@@ -17,6 +17,7 @@ class AndroidSttEngine(
         get() = if (speechManager.isOnDevice) "Android STT (Offline)" else "Android STT (red de Google)"
 
     override fun supportsStreaming(): Boolean = true
+    override fun supportsFileTranscription(): Boolean = false
 
     override fun isAvailable(context: Context, lang: String): Boolean = true
 

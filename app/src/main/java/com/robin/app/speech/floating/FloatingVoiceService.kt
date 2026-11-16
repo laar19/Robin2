@@ -32,8 +32,10 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.robin.app.MainActivity
+import com.robin.app.RobinApplication
 import com.robin.app.data.AppDatabase
 import com.robin.app.data.TranscriptionItem
+import com.robin.app.data.TranscriptionRepository
 import com.robin.app.speech.OnDeviceSpeechRecognizerHelper
 import com.robin.app.speech.accessibility.VoiceAccessibilityService
 import kotlinx.coroutines.CoroutineScope
@@ -399,17 +401,19 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
             val durationSecs = ((System.currentTimeMillis() - speechStartTime) / 1000).coerceAtLeast(1)
             serviceScope.launch {
                 try {
-                    val db = AppDatabase.getDatabase(applicationContext)
-                    db.transcriptionDao().insertTranscription(
+                    val repo = (application as? RobinApplication)?.container?.transcriptionRepository
+                        ?: AppDatabase.getDatabase(applicationContext).let { TranscriptionRepository(it.transcriptionDao()) }
+                    repo.insert(
                         TranscriptionItem(
                             text = trimmed,
                             timestamp = System.currentTimeMillis(),
                             engine = "Widget Flotante",
                             durationSecs = durationSecs,
-                            isFavorite = false
+                            isFavorite = false,
+                            source = "widget"
                         )
                     )
-                    Log.d(TAG, "Saved floating transcription to Room DB")
+                    Log.d(TAG, "Saved floating transcription to Room DB via container")
                 } catch (e: Exception) {
                     Log.e(TAG, "Error saving floating transcription to DB", e)
                 }

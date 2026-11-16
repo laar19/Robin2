@@ -3,6 +3,7 @@ package com.robin.app
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.robin.app.speech.ModelDownloadManager
+import com.robin.app.speech.ModelDownloadWorker
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -110,37 +111,63 @@ class ModelDownloadManagerTest {
     }
 
     @Test
-    fun testZipSlipProtection() {
-        // Build a mock zip in memory with a malicious entry "../evil.txt"
-        val bos = ByteArrayOutputStream()
-        ZipOutputStream(bos).use { zos ->
-            val evilEntry = ZipEntry("../../evil.txt")
-            zos.putNextEntry(evilEntry)
-            zos.write("malicious payload".toByteArray())
-            zos.closeEntry()
+    fun testSha256VerificationAndMismatch() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tempFile = File(context.cacheDir, "sha_test.bin").apply {
+            writeText("robin-model-payload")
         }
+        try {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("robin-model-payload".toByteArray())
+                .joinToString("") { "%02x".format(it) }
 
-        val maliciousZipBytes = bos.toByteArray()
-        val destDir = File(ApplicationProvider.getApplicationContext<Context>().cacheDir, "zip_test_dest")
-        destDir.mkdirs()
-        val canonicalDestDirPath = destDir.canonicalPath
+            val computed = ModelDownloadWorker.calculateSha256(tempFile)
+            assertEquals("Computed SHA-256 must match expected digest", digest, computed)
 
-        var caughtSecurityException = false
-        ZipInputStream(ByteArrayInputStream(maliciousZipBytes)).use { zis ->
-            var entry = zis.nextEntry
-            while (entry != null) {
-                val entryFile = File(destDir, entry.name)
-                val canonicalEntryPath = entryFile.canonicalPath
+            val wrongDigest = "0000000000000000000000000000000000000000000000000000000000000000"
+            assertFalse("Wrong SHA-256 must not match", computed.equals(wrongDigest, ignoreCase = true))
+        } finally {
+            tempFile.delete()
+        }
+    }
 
-                if (!canonicalEntryPath.startsWith(canonicalDestDirPath + File.separator) || entry.name.contains("..")) {
-                    caughtSecurityException = true
-                    break
-                }
-                entry = zis.nextEntry
+    @Test
+    fun testZipSlipProtectionCallsWorkerUnzipSafely() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val maliciousZip = File(context.cacheDir, "malicious_test.zip")
+        val safeZip = File(context.cacheDir, "safe_test.zip")
+        val destDir = File(context.cacheDir, "zip_test_dest").apply { mkdirs() }
+
+        try {
+            // 1. Safe zip extraction succeeds
+            ZipOutputStream(safeZip.outputStream()).use { zos ->
+                zos.putNextEntry(ZipEntry("model/config.json"))
+                zos.write("""{"ok":true}""".toByteArray())
+                zos.closeEntry()
             }
-        }
+            val rootDir = ModelDownloadWorker.unzipSafely(safeZip, destDir)
+            assertTrue(File(destDir, "model/config.json").exists())
+            assertEquals(null, rootDir) // no explicit directory entry, file extracted safely
 
-        assertTrue("Zip slip attempt must be detected and blocked", caughtSecurityException)
-        destDir.deleteRecursively()
+            // 2. Malicious zip with ../ traversal throws SecurityException
+            ZipOutputStream(maliciousZip.outputStream()).use { zos ->
+                zos.putNextEntry(ZipEntry("../../evil.txt"))
+                zos.write("malicious payload".toByteArray())
+                zos.closeEntry()
+            }
+
+            var caughtSecurityException = false
+            try {
+                ModelDownloadWorker.unzipSafely(maliciousZip, destDir)
+            } catch (_: SecurityException) {
+                caughtSecurityException = true
+            }
+
+            assertTrue("ModelDownloadWorker.unzipSafely must throw SecurityException on zip-slip", caughtSecurityException)
+        } finally {
+            maliciousZip.delete()
+            safeZip.delete()
+            destDir.deleteRecursively()
+        }
     }
 }

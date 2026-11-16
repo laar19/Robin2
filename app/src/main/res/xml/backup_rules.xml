@@ -1,12 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
-    <!-- Include user preferences like theme and language -->
+    <!-- Include only non-sensitive user preferences; all other domains/files (Keystore prefs, Room DB, downloaded models) are excluded by omission -->
     <include domain="sharedpref" path="robin_settings.xml" />
-
-    <!-- Exclude Keystore-encrypted preferences, database, and models -->
-    <exclude domain="sharedpref" path="robin_secure.xml" />
-    <exclude domain="database" path="robin_database" />
-    <exclude domain="database" path="robin_database-shm" />
-    <exclude domain="database" path="robin_database-wal" />
-    <exclude domain="file" path="speech_models" />
 </full-backup-content>

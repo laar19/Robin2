@@ -40,12 +40,95 @@ class AudioRecorder(
     private val context: Context,
     private val maxDurationMs: Long = 10 * 60 * 1000L // 10 minutes limit
 ) {
-    companion object {
-        private const val TAG = "AudioRecorder"
-        const val SAMPLE_RATE = 16000
-        const val CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO
-        const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
-    }
+        companion object {
+            private const val TAG = "AudioRecorder"
+            const val SAMPLE_RATE = 16000
+            const val CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO
+            const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
+
+            /**
+             * Generates a 44-byte standard RIFF/WAVE PCM header.
+             */
+            fun buildWavHeader(
+                audioLength: Long,
+                sampleRate: Int = SAMPLE_RATE,
+                channels: Int = 1,
+                bitsPerSample: Int = 16
+            ): ByteArray {
+                val totalDataLen = audioLength + 36
+                val byteRate = (sampleRate * channels * bitsPerSample / 8).toLong()
+                val blockAlign = (channels * bitsPerSample / 8).toShort()
+
+                val header = ByteArray(44)
+                // RIFF chunk descriptor
+                header[0] = 'R'.code.toByte()
+                header[1] = 'I'.code.toByte()
+                header[2] = 'F'.code.toByte()
+                header[3] = 'F'.code.toByte()
+                header[4] = (totalDataLen and 0xff).toByte()
+                header[5] = ((totalDataLen shr 8) and 0xff).toByte()
+                header[6] = ((totalDataLen shr 16) and 0xff).toByte()
+                header[7] = ((totalDataLen shr 24) and 0xff).toByte()
+                // WAVE header
+                header[8] = 'W'.code.toByte()
+                header[9] = 'A'.code.toByte()
+                header[10] = 'V'.code.toByte()
+                header[11] = 'E'.code.toByte()
+                // 'fmt ' subchunk
+                header[12] = 'f'.code.toByte()
+                header[13] = 'm'.code.toByte()
+                header[14] = 't'.code.toByte()
+                header[15] = ' '.code.toByte()
+                header[16] = 16 // 16 for PCM
+                header[17] = 0
+                header[18] = 0
+                header[19] = 0
+                header[20] = 1 // AudioFormat 1 = PCM
+                header[21] = 0
+                header[22] = channels.toByte()
+                header[23] = 0
+                header[24] = (sampleRate and 0xff).toByte()
+                header[25] = ((sampleRate shr 8) and 0xff).toByte()
+                header[26] = ((sampleRate shr 16) and 0xff).toByte()
+                header[27] = ((sampleRate shr 24) and 0xff).toByte()
+                header[28] = (byteRate and 0xff).toByte()
+                header[29] = ((byteRate shr 8) and 0xff).toByte()
+                header[30] = ((byteRate shr 16) and 0xff).toByte()
+                header[31] = ((byteRate shr 24) and 0xff).toByte()
+                header[32] = (blockAlign.toInt() and 0xff).toByte()
+                header[33] = ((blockAlign.toInt() shr 8) and 0xff).toByte()
+                header[34] = bitsPerSample.toByte()
+                header[35] = 0
+                // 'data' subchunk
+                header[36] = 'd'.code.toByte()
+                header[37] = 'a'.code.toByte()
+                header[38] = 't'.code.toByte()
+                header[39] = 'a'.code.toByte()
+                header[40] = (audioLength and 0xff).toByte()
+                header[41] = ((audioLength shr 8) and 0xff).toByte()
+                header[42] = ((audioLength shr 16) and 0xff).toByte()
+                header[43] = ((audioLength shr 24) and 0xff).toByte()
+                return header
+            }
+
+            fun writeWavHeader(
+                file: File,
+                audioLength: Long,
+                sampleRate: Int = SAMPLE_RATE,
+                channels: Int = 1,
+                bitsPerSample: Int = 16
+            ) {
+                val header = buildWavHeader(audioLength, sampleRate, channels, bitsPerSample)
+                try {
+                    RandomAccessFile(file, "rw").use { raf ->
+                        raf.seek(0)
+                        raf.write(header)
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error writing WAV header", e)
+                }
+            }
+        }
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
@@ -272,79 +355,7 @@ class AudioRecorder(
         currentOutputFile = null
     }
 
-    /**
-     * Writes standard 44-byte RIFF/WAVE header into the target file.
-     */
-    private fun writeWavHeader(
-        file: File,
-        audioLength: Long,
-        sampleRate: Int,
-        channels: Int,
-        bitsPerSample: Int
-    ) {
-        val totalDataLen = audioLength + 36
-        val byteRate = (sampleRate * channels * bitsPerSample / 8).toLong()
-        val blockAlign = (channels * bitsPerSample / 8).toShort()
 
-        val header = ByteArray(44)
-        // RIFF chunk descriptor
-        header[0] = 'R'.code.toByte()
-        header[1] = 'I'.code.toByte()
-        header[2] = 'F'.code.toByte()
-        header[3] = 'F'.code.toByte()
-        header[4] = (totalDataLen and 0xff).toByte()
-        header[5] = ((totalDataLen shr 8) and 0xff).toByte()
-        header[6] = ((totalDataLen shr 16) and 0xff).toByte()
-        header[7] = ((totalDataLen shr 24) and 0xff).toByte()
-        // WAVE header
-        header[8] = 'W'.code.toByte()
-        header[9] = 'A'.code.toByte()
-        header[10] = 'V'.code.toByte()
-        header[11] = 'E'.code.toByte()
-        // 'fmt ' subchunk
-        header[12] = 'f'.code.toByte()
-        header[13] = 'm'.code.toByte()
-        header[14] = 't'.code.toByte()
-        header[15] = ' '.code.toByte()
-        header[16] = 16 // 16 for PCM
-        header[17] = 0
-        header[18] = 0
-        header[19] = 0
-        header[20] = 1 // AudioFormat 1 = PCM
-        header[21] = 0
-        header[22] = channels.toByte()
-        header[23] = 0
-        header[24] = (sampleRate and 0xff).toByte()
-        header[25] = ((sampleRate shr 8) and 0xff).toByte()
-        header[26] = ((sampleRate shr 16) and 0xff).toByte()
-        header[27] = ((sampleRate shr 24) and 0xff).toByte()
-        header[28] = (byteRate and 0xff).toByte()
-        header[29] = ((byteRate shr 8) and 0xff).toByte()
-        header[30] = ((byteRate shr 16) and 0xff).toByte()
-        header[31] = ((byteRate shr 24) and 0xff).toByte()
-        header[32] = (blockAlign.toInt() and 0xff).toByte()
-        header[33] = ((blockAlign.toInt() shr 8) and 0xff).toByte()
-        header[34] = bitsPerSample.toByte()
-        header[35] = 0
-        // 'data' subchunk
-        header[36] = 'd'.code.toByte()
-        header[37] = 'a'.code.toByte()
-        header[38] = 't'.code.toByte()
-        header[39] = 'a'.code.toByte()
-        header[40] = (audioLength and 0xff).toByte()
-        header[41] = ((audioLength shr 8) and 0xff).toByte()
-        header[42] = ((audioLength shr 16) and 0xff).toByte()
-        header[43] = ((audioLength shr 24) and 0xff).toByte()
-
-        try {
-            RandomAccessFile(file, "rw").use { raf ->
-                raf.seek(0)
-                raf.write(header)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error writing WAV header", e)
-        }
-    }
 
     private fun requestAudioFocus() {
         val am = audioManager ?: return

@@ -1,0 +1,468 @@
+package com.robin.app.ui.screens
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.robin.app.MainActivity.RobinTranslations
+import com.robin.app.ui.components.CleanPulsatingSoundwaves
+import com.robin.app.ui.components.EngineListItem
+import com.robin.app.ui.components.RobinHeaderSection
+import com.robin.app.ui.components.TextStyleWithSafeSize
+import com.robin.app.ui.components.verticalScrollAndCompactLayout
+import com.robin.app.viewmodel.SttViewModel
+
+@Composable
+fun SttScreen(
+    viewModel: SttViewModel,
+    onNavigateToSettings: () -> Unit
+) {
+    val context = LocalContext.current
+    val uiLanguage by viewModel.uiLanguage.collectAsStateWithLifecycle()
+    val statusLabel by viewModel.statusLabel.collectAsStateWithLifecycle()
+    val isListening by viewModel.isListening.collectAsStateWithLifecycle()
+    val liveTranscript by viewModel.liveTranscript.collectAsStateWithLifecycle()
+    val matchError by viewModel.matchError.collectAsStateWithLifecycle()
+    val progressBar by viewModel.progressBar.collectAsStateWithLifecycle()
+    val currentLanguage by viewModel.currentLanguage.collectAsStateWithLifecycle()
+    val currentEngine by viewModel.chosenEngine.collectAsStateWithLifecycle()
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        uri?.let {
+            try {
+                context.contentResolver.openInputStream(it)?.use { stream ->
+                    val filename = it.lastPathSegment ?: "media_file"
+                    viewModel.processImportedFile(stream, filename)
+                }
+            } catch (e: Exception) {
+                Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { isGranted: Boolean ->
+        if (isGranted) {
+            viewModel.startRecording()
+        } else {
+            Toast.makeText(
+                context,
+                if (uiLanguage == "en") "Microphone permission is required." else "Se requiere permiso de micrófono.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    val isVoskDownloaded by viewModel.isVoskDownloaded.collectAsStateWithLifecycle()
+    val isWhisperDownloaded by viewModel.isWhisperDownloaded.collectAsStateWithLifecycle()
+    val isPiperDownloaded by viewModel.isPiperDownloaded.collectAsStateWithLifecycle()
+    val modelStatesMap by viewModel.modelStatesMap.collectAsStateWithLifecycle()
+    val pendingRetry by viewModel.pendingRetry.collectAsStateWithLifecycle()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp)
+    ) {
+        RobinHeaderSection(
+            uiLanguage = uiLanguage,
+            statusText = statusLabel,
+            onSettingsClick = onNavigateToSettings
+        )
+
+        AnimatedVisibility(visible = progressBar != null, enter = fadeIn(), exit = fadeOut()) {
+            progressBar?.let {
+                LinearProgressIndicator(
+                    progress = { it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp)
+                        .clip(RoundedCornerShape(4.dp)),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant
+                )
+            }
+        }
+
+        if (matchError != null || pendingRetry != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = matchError ?: RobinTranslations.get("pending_retry_msg", uiLanguage),
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    if (pendingRetry != null) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(onClick = { viewModel.discardPendingAudio() }) {
+                                Text(
+                                    RobinTranslations.get("discard_audio", uiLanguage),
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Button(
+                                onClick = { viewModel.retryPendingWhisperApi() },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = MaterialTheme.colorScheme.onError
+                                )
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(RobinTranslations.get("retry_btn", uiLanguage))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScrollAndCompactLayout(),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            // Native Engines Status Card
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFFD4E8E0)),
+                shape = RoundedCornerShape(24.dp),
+                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Native Engines",
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF334155),
+                                letterSpacing = (-0.3).sp
+                            )
+                        )
+                        Surface(
+                            color = Color.White.copy(alpha = 0.6f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(
+                                text = "Ready Offline",
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF047857),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            EngineListItem(name = "Vosk STT", downloaded = isVoskDownloaded, modifier = Modifier.weight(1f))
+                            EngineListItem(name = "Whisper Tiny", downloaded = isWhisperDownloaded, modifier = Modifier.weight(1f))
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            EngineListItem(name = "Piper TTS", downloaded = isPiperDownloaded, modifier = Modifier.weight(1f))
+                            EngineListItem(name = "Android STT", downloaded = true, modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+
+            // Engine Selection
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(16.dp),
+                elevation = CardDefaults.cardElevation(2.dp)
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Text(
+                        text = RobinTranslations.get("choose_engine", uiLanguage),
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val androidSttLabel = if (viewModel.isSpeechOnDevice()) "Android STT (Offline)" else "Android STT (Google)"
+                        Button(
+                            onClick = { viewModel.setChosenEngine("android_stt") },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (currentEngine == "android_stt") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = if (currentEngine == "android_stt") MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        ) {
+                            Text(androidSttLabel, style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold))
+                        }
+
+                        // Vosk
+                        val voskModelId = if (currentLanguage == "en") "vosk_en" else "vosk_es"
+                        val isVoskInstalled = isVoskDownloaded
+                        if (isVoskInstalled) {
+                            Button(
+                                onClick = { viewModel.setChosenEngine("vosk") },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (currentEngine == "vosk") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                    contentColor = if (currentEngine == "vosk") MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            ) {
+                                Text("Vosk STT (Offline)", style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold))
+                            }
+                        } else {
+                            FilledTonalButton(
+                                onClick = { viewModel.downloadModel(voskModelId) },
+                                modifier = Modifier.testTag("download_vosk_button")
+                            ) {
+                                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(13.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Descargar Vosk ($currentLanguage)", style = TextStyleWithSafeSize().copy(fontSize = 11.sp))
+                            }
+                        }
+
+                        // Whisper Local
+                        if (isWhisperDownloaded) {
+                            Button(
+                                onClick = { viewModel.setChosenEngine("whisper_cpp") },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (currentEngine == "whisper_cpp") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                    contentColor = if (currentEngine == "whisper_cpp") MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            ) {
+                                Text("Whisper Local (Offline)", style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold))
+                            }
+                        } else {
+                            FilledTonalButton(onClick = { viewModel.downloadModel("whisper_tiny") }) {
+                                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(13.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Descargar Whisper Tiny", style = TextStyleWithSafeSize().copy(fontSize = 11.sp))
+                            }
+                        }
+
+                        Button(
+                            onClick = { viewModel.setChosenEngine("whisper_api") },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (currentEngine == "whisper_api") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = if (currentEngine == "whisper_api") MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        ) {
+                            Text("Whisper API", style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold))
+                        }
+                    }
+                }
+            }
+
+            // Big Record Button
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(92.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            if (isListening) {
+                                viewModel.stopRecording()
+                            } else {
+                                val hasPermission = ContextCompat.checkSelfPermission(
+                                    context, Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (hasPermission) {
+                                    viewModel.startRecording()
+                                } else {
+                                    permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            }
+                        }
+                        .background(
+                            color = if (isListening) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                            shape = CircleShape
+                        )
+                        .padding(4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isListening) Icons.Default.Stop else Icons.Default.Mic,
+                        contentDescription = "Grabar",
+                        tint = Color.White,
+                        modifier = Modifier.size(38.dp)
+                    )
+                }
+            }
+
+            val rmsLevel by viewModel.rmsLevel.collectAsStateWithLifecycle()
+            CleanPulsatingSoundwaves(isPulsing = isListening, rmsLevel = rmsLevel)
+
+            // Results container
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 100.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.12f))
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "LATEST RESULT • OFFLINE ENGINE",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                        letterSpacing = 1.sp
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = liveTranscript.ifBlank { "Presiona grabar o ingresa archivos de audio para transcribir localmente." },
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            lineHeight = 20.sp,
+                            color = if (liveTranscript.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f) else MaterialTheme.colorScheme.onSurface
+                        )
+                    )
+                }
+            }
+
+            val isFileTranscribing by viewModel.isFileTranscribing.collectAsStateWithLifecycle()
+            val fileEngine = remember(currentEngine, isWhisperDownloaded, isVoskDownloaded) {
+                viewModel.getFileTranscriptionEngine()
+            }
+
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(imageVector = Icons.Default.Info, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Transcriptor de archivos: ${fileEngine.displayName} (MediaCodec 16 kHz Mono)",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            // File Actions
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { filePickerLauncher.launch(arrayOf("*/*")) },
+                    enabled = !isFileTranscribing,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(50.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(if (uiLanguage == "en") "Import Media" else "Importar Audio/Video", style = TextStyleWithSafeSize().copy(fontWeight = FontWeight.Bold))
+                }
+
+                if (isFileTranscribing) {
+                    Button(
+                        onClick = { viewModel.cancelFileTranscription() },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(50.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.Cancel, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(if (uiLanguage == "en") "Cancel" else "Cancelar", style = TextStyleWithSafeSize().copy(fontWeight = FontWeight.Bold))
+                    }
+                }
+
+                if (liveTranscript.isNotBlank() && liveTranscript != "Listo para hablar..." && liveTranscript != "Escuchando...") {
+                    Button(
+                        onClick = {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Robin Transcript", liveTranscript))
+                            Toast.makeText(context, "Copiado", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(50.dp),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Copiar", style = TextStyleWithSafeSize().copy(fontWeight = FontWeight.Bold))
+                    }
+                }
+            }
+        }
+    }
+}

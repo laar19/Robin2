@@ -51,12 +51,7 @@ object GeminiClient {
             contentsArray.put(contentObj)
             root.put("contents", contentsArray)
 
-            val requestBody = root.toString().toRequestBody("application/json".toMediaType())
-            val request = Request.Builder()
-                .url(url)
-                .addHeader("x-goog-api-key", trimmedKey)
-                .post(requestBody)
-                .build()
+            val request = buildRequest(url, trimmedKey, prompt)
 
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
@@ -88,5 +83,25 @@ object GeminiClient {
             Log.e(TAG, "Error in processTextWithGemini", e)
             return@withContext Result.failure(e)
         }
+    }
+
+    fun buildRequest(url: String, apiKey: String, prompt: String): Request {
+        val root = JSONObject()
+        val contentsArray = JSONArray()
+        val contentObj = JSONObject()
+        val partsArray = JSONArray()
+        val partObj = JSONObject()
+        partObj.put("text", prompt)
+        partsArray.put(partObj)
+        contentObj.put("parts", partsArray)
+        contentsArray.put(contentObj)
+        root.put("contents", contentsArray)
+
+        val requestBody = root.toString().toRequestBody("application/json".toMediaType())
+        return Request.Builder()
+            .url(url)
+            .addHeader("x-goog-api-key", apiKey.trim())
+            .post(requestBody)
+            .build()
     }
 }

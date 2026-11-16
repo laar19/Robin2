@@ -1,0 +1,122 @@
+package com.robin.app.data
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.*
+import androidx.datastore.preferences.preferencesDataStore
+import androidx.datastore.preferences.SharedPreferencesMigration
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.map
+import java.io.IOException
+
+val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "robin_settings_datastore",
+    produceMigrations = { context ->
+        listOf(
+            SharedPreferencesMigration(
+                context = context,
+                sharedPreferencesName = "robin_settings"
+            )
+        )
+    }
+)
+
+data class RobinUserSettings(
+    val uiLanguage: String = "es",
+    val isDarkMode: Boolean = false,
+    val whisperApiEndpoint: String = "https://api.openai.com/v1/audio/transcriptions",
+    val sttModelName: String = "whisper-1",
+    val ttsModelName: String = "tts-1",
+    val saveImeFloatingHistory: Boolean = true,
+    val downloadWifiOnly: Boolean = false,
+    val maxHistoryItemsLimit: Int = 500,
+    val defaultSttEngine: String = "android_stt",
+    val defaultTtsEngine: String = "android",
+    val audioLanguage: String = "es"
+)
+
+class SettingsRepository(private val context: Context) {
+
+    companion object {
+        val KEY_UI_LANGUAGE = stringPreferencesKey("ui_language")
+        val KEY_IS_DARK_MODE = booleanPreferencesKey("is_dark_mode")
+        val KEY_WHISPER_ENDPOINT = stringPreferencesKey("whisper_api_endpoint")
+        val KEY_STT_MODEL_NAME = stringPreferencesKey("stt_model_name")
+        val KEY_TTS_MODEL_NAME = stringPreferencesKey("tts_model_name")
+        val KEY_SAVE_IME_FLOATING_HISTORY = booleanPreferencesKey("save_ime_floating_history")
+        val KEY_DOWNLOAD_WIFI_ONLY = booleanPreferencesKey("download_wifi_only")
+        val KEY_MAX_HISTORY_ITEMS = intPreferencesKey("max_history_items")
+        val KEY_DEFAULT_STT_ENGINE = stringPreferencesKey("default_stt_engine")
+        val KEY_DEFAULT_TTS_ENGINE = stringPreferencesKey("default_tts_engine")
+        val KEY_AUDIO_LANGUAGE = stringPreferencesKey("audio_language")
+    }
+
+    val userSettingsFlow: Flow<RobinUserSettings> = context.settingsDataStore.data
+        .catch { exception ->
+            if (exception is IOException) {
+                emit(emptyPreferences())
+            } else {
+                throw exception
+            }
+        }
+        .map { prefs ->
+            RobinUserSettings(
+                uiLanguage = prefs[KEY_UI_LANGUAGE] ?: "es",
+                isDarkMode = prefs[KEY_IS_DARK_MODE] ?: false,
+                whisperApiEndpoint = prefs[KEY_WHISPER_ENDPOINT] ?: "https://api.openai.com/v1/audio/transcriptions",
+                sttModelName = prefs[KEY_STT_MODEL_NAME] ?: "whisper-1",
+                ttsModelName = prefs[KEY_TTS_MODEL_NAME] ?: "tts-1",
+                saveImeFloatingHistory = prefs[KEY_SAVE_IME_FLOATING_HISTORY] ?: true,
+                downloadWifiOnly = prefs[KEY_DOWNLOAD_WIFI_ONLY] ?: false,
+                maxHistoryItemsLimit = prefs[KEY_MAX_HISTORY_ITEMS] ?: 500,
+                defaultSttEngine = prefs[KEY_DEFAULT_STT_ENGINE] ?: "android_stt",
+                defaultTtsEngine = prefs[KEY_DEFAULT_TTS_ENGINE] ?: "android",
+                audioLanguage = prefs[KEY_AUDIO_LANGUAGE] ?: "es"
+            )
+        }
+
+    suspend fun setUiLanguage(lang: String) {
+        context.settingsDataStore.edit { it[KEY_UI_LANGUAGE] = lang }
+    }
+
+    suspend fun setDarkMode(enabled: Boolean) {
+        context.settingsDataStore.edit { it[KEY_IS_DARK_MODE] = enabled }
+    }
+
+    suspend fun setWhisperApiEndpoint(endpoint: String) {
+        context.settingsDataStore.edit { it[KEY_WHISPER_ENDPOINT] = endpoint }
+    }
+
+    suspend fun setSttModelName(name: String) {
+        context.settingsDataStore.edit { it[KEY_STT_MODEL_NAME] = name }
+    }
+
+    suspend fun setTtsModelName(name: String) {
+        context.settingsDataStore.edit { it[KEY_TTS_MODEL_NAME] = name }
+    }
+
+    suspend fun setSaveImeFloatingHistory(enabled: Boolean) {
+        context.settingsDataStore.edit { it[KEY_SAVE_IME_FLOATING_HISTORY] = enabled }
+    }
+
+    suspend fun setDownloadWifiOnly(enabled: Boolean) {
+        context.settingsDataStore.edit { it[KEY_DOWNLOAD_WIFI_ONLY] = enabled }
+    }
+
+    suspend fun setMaxHistoryItemsLimit(limit: Int) {
+        context.settingsDataStore.edit { it[KEY_MAX_HISTORY_ITEMS] = limit }
+    }
+
+    suspend fun setDefaultSttEngine(engine: String) {
+        context.settingsDataStore.edit { it[KEY_DEFAULT_STT_ENGINE] = engine }
+    }
+
+    suspend fun setDefaultTtsEngine(engine: String) {
+        context.settingsDataStore.edit { it[KEY_DEFAULT_TTS_ENGINE] = engine }
+    }
+
+    suspend fun setAudioLanguage(lang: String) {
+        context.settingsDataStore.edit { it[KEY_AUDIO_LANGUAGE] = lang }
+    }
+}

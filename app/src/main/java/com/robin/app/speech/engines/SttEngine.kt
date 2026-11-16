@@ -15,6 +15,7 @@ interface SttEngine {
     val displayName: String
 
     fun supportsStreaming(): Boolean
+    fun supportsFileTranscription(): Boolean = true
 
     fun isAvailable(context: Context, lang: String): Boolean
 

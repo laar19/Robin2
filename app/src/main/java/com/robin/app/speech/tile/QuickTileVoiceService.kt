@@ -43,8 +43,7 @@ class QuickTileVoiceService : TileService() {
                 )
                 startActivityAndCollapse(pendingIntent)
             } else {
-                @Suppress("DEPRECATION")
-                startActivityAndCollapse(overlayIntent)
+                startActivityAndCollapseLegacy(overlayIntent)
             }
             return
         }
@@ -86,5 +85,11 @@ class QuickTileVoiceService : TileService() {
         tile.state = Tile.STATE_INACTIVE
         tile.label = "Dictado Robin"
         tile.updateTile()
+    }
+
+    @Suppress("DEPRECATION")
+    @android.annotation.SuppressLint("StartActivityAndCollapseDeprecated")
+    private fun startActivityAndCollapseLegacy(intent: Intent) {
+        startActivityAndCollapse(intent)
     }
 }

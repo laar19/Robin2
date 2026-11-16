@@ -18,7 +18,12 @@ import javax.crypto.spec.GCMParameterSpec
  * The encryption key is securely generated and retained in Android Keystore (cannot be exported).
  * Ciphertext and IV are encoded in Base64 and stored in "robin_secure" SharedPreferences.
  */
-class SecureStorage(context: Context) {
+class SecureStorage internal constructor(
+    context: Context,
+    private val customKeyProvider: (() -> SecretKey)? = null
+) {
+
+    constructor(context: Context) : this(context, null)
 
     companion object {
         private const val TAG = "SecureStorage"
@@ -34,7 +39,9 @@ class SecureStorage(context: Context) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     init {
-        ensureKeyExists()
+        if (customKeyProvider == null) {
+            ensureKeyExists()
+        }
     }
 
     private fun ensureKeyExists() {
@@ -65,6 +72,7 @@ class SecureStorage(context: Context) {
     }
 
     private fun getSecretKey(): SecretKey {
+        customKeyProvider?.let { return it() }
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         return (keyStore.getEntry(KEY_ALIAS, null) as KeyStore.SecretKeyEntry).secretKey
     }

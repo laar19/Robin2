@@ -43,6 +43,58 @@ class ModelDownloadWorker(
         const val KEY_DOWNLOADED_BYTES = "downloaded_bytes"
         const val KEY_TOTAL_BYTES = "total_bytes"
         const val KEY_ERROR = "error"
+
+        fun calculateSha256(file: File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            FileInputStream(file).use { fis ->
+                val buffer = ByteArray(65536)
+                var n: Int
+                while (fis.read(buffer).also { n = it } != -1) {
+                    digest.update(buffer, 0, n)
+                }
+            }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        fun unzipSafely(zipFile: File, destinationDir: File): String? {
+            val canonicalDestDirPath = destinationDir.canonicalPath
+            var rootDirName: String? = null
+            ZipInputStream(FileInputStream(zipFile)).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    val entryName = entry.name
+                    val entryFile = File(destinationDir, entryName)
+                    val canonicalEntryPath = entryFile.canonicalPath
+
+                    // Zip slip vulnerability protection
+                    if (!canonicalEntryPath.startsWith(canonicalDestDirPath + File.separator) &&
+                        canonicalEntryPath != canonicalDestDirPath
+                    ) {
+                        throw SecurityException("Entrada ZIP maliciosa detectada (zip-slip): $entryName")
+                    }
+
+                    if (entryName.contains("..")) {
+                        throw SecurityException("Ruta relativa prohibida en entrada ZIP: $entryName")
+                    }
+
+                    if (rootDirName == null && entry.isDirectory) {
+                        rootDirName = entryName.trimEnd('/')
+                    }
+
+                    if (entry.isDirectory) {
+                        entryFile.mkdirs()
+                    } else {
+                        entryFile.parentFile?.mkdirs()
+                        FileOutputStream(entryFile).use { fos ->
+                            zis.copyTo(fos)
+                        }
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+            return rootDirName
+        }
     }
 
     private val httpClient = OkHttpClient.Builder()
@@ -233,57 +285,7 @@ class ModelDownloadWorker(
         }
     }
 
-    private fun calculateSha256(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        FileInputStream(file).use { fis ->
-            val buffer = ByteArray(16384)
-            var n: Int
-            while (fis.read(buffer).also { n = it } != -1) {
-                digest.update(buffer, 0, n)
-            }
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
-    }
 
-    private fun unzipSafely(zipFile: File, destinationDir: File): String? {
-        val canonicalDestDirPath = destinationDir.canonicalPath
-        var rootDirName: String? = null
-        ZipInputStream(FileInputStream(zipFile)).use { zis ->
-            var entry = zis.nextEntry
-            while (entry != null) {
-                val entryName = entry.name
-                val entryFile = File(destinationDir, entryName)
-                val canonicalEntryPath = entryFile.canonicalPath
-
-                // Zip slip vulnerability protection
-                if (!canonicalEntryPath.startsWith(canonicalDestDirPath + File.separator) &&
-                    canonicalEntryPath != canonicalDestDirPath
-                ) {
-                    throw SecurityException("Entrada ZIP maliciosa detectada (zip-slip): $entryName")
-                }
-
-                if (entryName.contains("..")) {
-                    throw SecurityException("Ruta relativa prohibida en entrada ZIP: $entryName")
-                }
-
-                if (rootDirName == null && entry.isDirectory) {
-                    rootDirName = entryName.trimEnd('/')
-                }
-
-                if (entry.isDirectory) {
-                    entryFile.mkdirs()
-                } else {
-                    entryFile.parentFile?.mkdirs()
-                    FileOutputStream(entryFile).use { fos ->
-                        zis.copyTo(fos)
-                    }
-                }
-                zis.closeEntry()
-                entry = zis.nextEntry
-            }
-        }
-        return rootDirName
-    }
 
     private fun untarBz2Safely(tarBz2File: File, destinationDir: File): String? {
         val canonicalDestDirPath = destinationDir.canonicalPath

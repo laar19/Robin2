@@ -18,7 +18,7 @@ class GeminiSttEngine(
 
     override fun isAvailable(context: Context, lang: String): Boolean {
         val key = apiKeyProvider().trim()
-        return key.isNotBlank() && key != "MY_GEMINI_API_KEY" && isNetworkAvailableProvider()
+        return key.isNotBlank() && key != "MY_GEMINI_API_KEY"
     }
 
     override suspend fun transcribe(file: File, lang: String): Result<String> {

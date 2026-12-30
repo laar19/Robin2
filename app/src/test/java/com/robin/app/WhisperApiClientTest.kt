@@ -129,5 +129,85 @@ class WhisperApiClientTest {
         val ex = result.exceptionOrNull()
         assertTrue("Exception must be WhisperApiException.Unknown but was $ex", ex is WhisperApiException.Unknown)
         assertEquals(WhisperApiException.ErrorType.UNKNOWN, (ex as WhisperApiException.Unknown).errorType)
+        assertTrue("Error message must not leak raw server body", ex.messageEs.contains("SECRET").not() && !ex.messageEs.contains("Not JSON"))
+    }
+
+    @Test
+    fun testWhisperEmptyTextReturnsEmptyResponse() = runBlocking {
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"text": "   "}""")
+                .setHeader("Content-Type", "application/json")
+        )
+
+        val serverUrl = mockWebServer.url("/v1/audio/transcriptions").toString()
+        val result = WhisperApiClient.transcribeAudio(
+            file = tempAudioFile,
+            apiKey = "sk-valid-key",
+            endpointUrl = serverUrl,
+            model = "whisper-1",
+            language = "es"
+        )
+
+        assertTrue("Result should be failure for empty speech", result.isFailure)
+        val ex = result.exceptionOrNull()
+        assertTrue("Exception must be WhisperApiException.EmptyResponse but was $ex", ex is WhisperApiException.EmptyResponse)
+        assertEquals(WhisperApiException.ErrorType.EMPTY_RESPONSE, (ex as WhisperApiException.EmptyResponse).errorType)
+        assertTrue(ex.messageEs.contains("Whisper"))
+        assertTrue(ex.messageEn.contains("Whisper"))
+    }
+
+    @Test
+    fun testServerErrorDoesNotLeakServerResponseBody() = runBlocking {
+        val secretLeak = "INTERNAL_SERVER_SECRET_STACKTRACE_12345"
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(502)
+                .setBody(secretLeak)
+        )
+
+        val serverUrl = mockWebServer.url("/v1/audio/transcriptions").toString()
+        val result = WhisperApiClient.transcribeAudio(
+            file = tempAudioFile,
+            apiKey = "sk-valid-key",
+            endpointUrl = serverUrl,
+            model = "whisper-1",
+            language = "es"
+        )
+
+        assertTrue(result.isFailure)
+        val ex = result.exceptionOrNull() as WhisperApiException.ServerError
+        assertEquals(502, ex.httpCode)
+        assertTrue("messageEs must not leak server body", !ex.messageEs.contains(secretLeak))
+        assertTrue("messageEn must not leak server body", !ex.messageEn.contains(secretLeak))
+    }
+
+    @Test
+    fun testInvalidEndpointRejectsBeforeAnyNetworkRequest() = runBlocking {
+        val invalidEndpoints = listOf(
+            "",
+            "https://",
+            "http://",
+            "ftp://example.com/audio",
+            "http://api.openai.com/v1/audio/transcriptions",
+            "not-a-valid-url"
+        )
+
+        for (endpoint in invalidEndpoints) {
+            val result = WhisperApiClient.transcribeAudio(
+                file = tempAudioFile,
+                apiKey = "sk-valid-key",
+                endpointUrl = endpoint,
+                model = "whisper-1",
+                language = "es"
+            )
+            assertTrue("Expected failure for invalid endpoint '$endpoint'", result.isFailure)
+            assertTrue(
+                "Expected InsecureEndpoint for '$endpoint' but got ${result.exceptionOrNull()}",
+                result.exceptionOrNull() is WhisperApiException.InsecureEndpoint
+            )
+        }
+        assertEquals(0, mockWebServer.requestCount)
     }
 }

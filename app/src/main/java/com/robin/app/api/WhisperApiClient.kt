@@ -39,6 +39,7 @@ sealed class WhisperApiException(
         SERVER_ERROR,
         TIMEOUT,
         INSECURE_ENDPOINT,
+        EMPTY_RESPONSE,
         UNKNOWN
     }
 
@@ -49,31 +50,31 @@ sealed class WhisperApiException(
         cause = cause
     )
 
-    class InvalidKey(code: Int = 401, details: String = "") : WhisperApiException(
+    class InvalidKey(code: Int = 401, @Suppress("UNUSED_PARAMETER") details: String = "") : WhisperApiException(
         ErrorType.INVALID_KEY,
         "Clave de API inválida o expirada (HTTP 401). Verifica tu OpenAI API Key en Ajustes.",
         "Invalid or expired API Key (HTTP 401). Check your OpenAI API Key in Settings.",
         httpCode = code
     )
 
-    class FileTooLarge(code: Int = 413, details: String = "") : WhisperApiException(
+    class FileTooLarge(code: Int = 413, @Suppress("UNUSED_PARAMETER") details: String = "") : WhisperApiException(
         ErrorType.FILE_TOO_LARGE,
         "El archivo de audio excede el límite permitido por OpenAI (máximo 25 MB).",
         "The audio file exceeds OpenAI's 25 MB limit.",
         httpCode = code
     )
 
-    class RateLimit(code: Int = 429, details: String = "") : WhisperApiException(
+    class RateLimit(code: Int = 429, @Suppress("UNUSED_PARAMETER") details: String = "") : WhisperApiException(
         ErrorType.RATE_LIMIT,
         "Límite de cuota o peticiones excedido (HTTP 429). Revisa tu plan en OpenAI.",
         "Rate or quota limit exceeded (HTTP 429). Check your OpenAI billing or usage limits.",
         httpCode = code
     )
 
-    class ServerError(code: Int, details: String = "") : WhisperApiException(
+    class ServerError(code: Int, @Suppress("UNUSED_PARAMETER") details: String = "") : WhisperApiException(
         ErrorType.SERVER_ERROR,
-        "Error en el servidor de Whisper (HTTP $code): ${details.take(150)}",
-        "Whisper server error (HTTP $code): ${details.take(150)}",
+        "Error en el servidor de Whisper (HTTP $code). Intenta nuevamente más tarde.",
+        "Whisper server error (HTTP $code). Please try again later.",
         httpCode = code
     )
 
@@ -84,16 +85,23 @@ sealed class WhisperApiException(
         cause = cause
     )
 
-    class InsecureEndpoint(url: String) : WhisperApiException(
+    class InsecureEndpoint(@Suppress("UNUSED_PARAMETER") url: String) : WhisperApiException(
         ErrorType.INSECURE_ENDPOINT,
-        "El endpoint debe usar HTTPS. Solo se permite HTTP para localhost o IPs de red local privadas.",
-        "The endpoint must use HTTPS. HTTP is only permitted for localhost or private local IPs."
+        "El endpoint de Whisper no es válido o no usa HTTPS. Solo se permite HTTP en localhost o red local privada.",
+        "The Whisper endpoint is invalid or does not use HTTPS. HTTP is only permitted for localhost or private local IPs."
     )
 
-    class Unknown(code: Int?, details: String, cause: Throwable? = null) : WhisperApiException(
+    class EmptyResponse(code: Int? = 200) : WhisperApiException(
+        ErrorType.EMPTY_RESPONSE,
+        "No se detectó voz en el audio o Whisper devolvió una respuesta vacía.",
+        "No speech was detected in the audio or Whisper returned an empty response.",
+        httpCode = code
+    )
+
+    class Unknown(code: Int?, @Suppress("UNUSED_PARAMETER") details: String = "", cause: Throwable? = null) : WhisperApiException(
         ErrorType.UNKNOWN,
-        "Error al transcribir con Whisper API${if (code != null) " (HTTP $code)" else ""}: ${details.take(150)}",
-        "Error transcribing with Whisper API${if (code != null) " (HTTP $code)" else ""}: ${details.take(150)}",
+        "Error al transcribir con Whisper API${if (code != null) " (HTTP $code)" else ""}.",
+        "Error transcribing with Whisper API${if (code != null) " (HTTP $code)" else ""}.",
         httpCode = code,
         cause = cause
     )
@@ -116,10 +124,11 @@ object WhisperApiClient {
 
     /**
      * Validates whether an endpoint URL is accepted.
-     * Must be https:// unless localhost/10.0.2.2/private local IPs (RFC 1918).
+     * Must have a non-blank host and use https:// unless localhost/10.0.2.2/private local IPs (RFC 1918).
      */
     fun validateEndpoint(endpointUrl: String): Boolean {
         val trimmed = endpointUrl.trim()
+        if (trimmed.isEmpty()) return false
         val (scheme, host) = try {
             val parsed = java.net.URI(trimmed)
             Pair(parsed.scheme?.lowercase(), parsed.host?.lowercase())
@@ -132,9 +141,9 @@ object WhisperApiClient {
             }
         }
 
+        if (host.isNullOrBlank()) return false
         if (scheme == "https") return true
         if (scheme == "http") {
-            if (host == null) return false
             return isLocalOrPrivateHost(host)
         }
         return false
@@ -181,22 +190,22 @@ object WhisperApiClient {
         }
 
         if (trimmedKey.isEmpty()) {
-            return@withContext Result.failure(WhisperApiException.InvalidKey(401, "API Key no configurada"))
+            return@withContext Result.failure(WhisperApiException.InvalidKey(401))
         }
 
         if (!file.exists() || file.length() == 0L) {
-            return@withContext Result.failure(WhisperApiException.Unknown(null, "Archivo de audio no existe o está vacío"))
+            return@withContext Result.failure(WhisperApiException.Unknown(null))
         }
 
         if (file.length() > 25 * 1024 * 1024L) {
-            return@withContext Result.failure(WhisperApiException.FileTooLarge(413, "El archivo excede 25 MB"))
+            return@withContext Result.failure(WhisperApiException.FileTooLarge(413))
         }
 
         val requestFile = file.asRequestBody("audio/wav".toMediaType())
         val multipartBody = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("file", file.name, requestFile)
-            .addFormDataPart("model", model.ifBlank { "whisper-1" })
+            .addFormDataPart("model", model.trim().ifBlank { "whisper-1" })
             .addFormDataPart("language", mapLanguageCode(language))
             .addFormDataPart("response_format", "json")
             .build()
@@ -214,26 +223,26 @@ object WhisperApiClient {
 
                 if (!response.isSuccessful) {
                     val ex = when (code) {
-                        401 -> WhisperApiException.InvalidKey(code, bodyString)
-                        413 -> WhisperApiException.FileTooLarge(code, bodyString)
-                        429 -> WhisperApiException.RateLimit(code, bodyString)
-                        in 500..599 -> WhisperApiException.ServerError(code, bodyString)
-                        else -> WhisperApiException.Unknown(code, bodyString)
+                        401 -> WhisperApiException.InvalidKey(code)
+                        413 -> WhisperApiException.FileTooLarge(code)
+                        429 -> WhisperApiException.RateLimit(code)
+                        in 500..599 -> WhisperApiException.ServerError(code)
+                        else -> WhisperApiException.Unknown(code)
                     }
                     return@withContext Result.failure(ex)
                 }
 
                 val parsed = try {
                     adapter.fromJson(bodyString)
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     null
                 }
 
-                val text = parsed?.text?.trim()
-                if (text != null) {
-                    Result.success(text)
-                } else {
-                    Result.failure(WhisperApiException.Unknown(code, "Respuesta sin campo 'text': $bodyString"))
+                val rawText = parsed?.text
+                when {
+                    rawText == null -> Result.failure(WhisperApiException.Unknown(code))
+                    rawText.trim().isEmpty() -> Result.failure(WhisperApiException.EmptyResponse(code))
+                    else -> Result.success(rawText.trim())
                 }
             }
         } catch (e: SocketTimeoutException) {
@@ -241,13 +250,13 @@ object WhisperApiClient {
         } catch (e: IOException) {
             Result.failure(WhisperApiException.NoNetwork(e))
         } catch (e: Exception) {
-            Result.failure(WhisperApiException.Unknown(null, e.localizedMessage ?: "Error desconocido", e))
+            Result.failure(WhisperApiException.Unknown(null, cause = e))
         }
     }
 
     /**
      * Tests connection by sending 1 second of silent WAV audio.
-     * Returns Pair<Int, String> (HTTP Status Code, message / response body).
+     * Returns Pair<Int, String> (HTTP Status Code, sanitized status summary).
      */
     suspend fun testConnection(
         apiKey: String,
@@ -281,8 +290,7 @@ object WhisperApiClient {
         try {
             client.newCall(request).execute().use { response ->
                 val code = response.code
-                val body = response.body?.string().orEmpty()
-                Result.success(Pair(code, body))
+                Result.success(Pair(code, "HTTP $code"))
             }
         } catch (e: SocketTimeoutException) {
             Result.failure(WhisperApiException.Timeout(e))

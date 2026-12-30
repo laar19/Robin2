@@ -1,6 +1,11 @@
 package com.robin.app
 
 import android.app.Application
+import com.robin.app.audio.RecordingsCleanup
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
  * RobinApplication:
@@ -12,10 +17,15 @@ class RobinApplication : Application() {
     lateinit var container: AppContainer
         private set
 
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     override fun onCreate() {
         super.onCreate()
         instance = this
         container = AppContainer(this)
+        appScope.launch {
+            RecordingsCleanup.cleanupOldRecordings(cacheDir)
+        }
     }
 
     companion object {

@@ -68,11 +68,14 @@ class MainActivity : ComponentActivity() {
             if (uri != null) {
                 try {
                     contentResolver.openInputStream(uri)?.let { stream ->
-                        val filename = uri.lastPathSegment ?: "shared_media_${System.currentTimeMillis()}"
+                        val filename = com.robin.app.audio.RecordingsCleanup.sanitizeFilename(
+                            uri.lastPathSegment,
+                            fallbackBaseName = "shared_media_${System.currentTimeMillis()}"
+                        )
                         sttViewModel.processImportedFile(stream, filename)
                     }
                 } catch (e: Exception) {
-                    Log.e("MainActivity", "Error handling shared media intent", e)
+                    Log.e("MainActivity", "Error handling shared media intent")
                 }
             }
         }

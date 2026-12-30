@@ -10,6 +10,7 @@ import com.robin.app.api.WhisperApiException
 import com.robin.app.audio.AudioCaptureController
 import com.robin.app.audio.AudioDecoder
 import com.robin.app.audio.AudioRecorder
+import com.robin.app.audio.RecordingsCleanup
 import com.robin.app.audio.UnsupportedAudioFormatException
 import com.robin.app.data.TranscriptionItem
 import com.robin.app.data.TranscriptionRepository
@@ -49,12 +50,13 @@ class SttViewModel @JvmOverloads constructor(
     private val repositoryOverride: TranscriptionRepository? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clock: () -> Long = { System.currentTimeMillis() },
-    observeCatalogUpdates: Boolean = true
+    observeCatalogUpdates: Boolean = true,
+    containerOverride: com.robin.app.AppContainer? = null
 ) : AndroidViewModel(application) {
 
     private val TAG = "SttViewModel"
 
-    private val container = (application as RobinApplication).container
+    private val container = containerOverride ?: (application as RobinApplication).container
     private val repository: TranscriptionRepository = repositoryOverride ?: container.transcriptionRepository
     private val speechManager: SpeechManager = container.speechManager
     private val settingsRepo = container.settingsRepository
@@ -108,6 +110,9 @@ class SttViewModel @JvmOverloads constructor(
     private val _pendingRetry = MutableStateFlow<PendingAudioRetry?>(null)
     val pendingRetry: StateFlow<PendingAudioRetry?> = _pendingRetry.asStateFlow()
 
+    private val _lastResultEngineName = MutableStateFlow<String?>(null)
+    val lastResultEngineName: StateFlow<String?> = _lastResultEngineName.asStateFlow()
+
     private var fileTranscriptionJob: Job? = null
 
     private val sessionLock = Any()
@@ -115,6 +120,7 @@ class SttViewModel @JvmOverloads constructor(
     private var activeSessionStartMs: Long = 0L
     private var stoppedSessionDurationSecs: Long? = null
     private var sessionResultSaved: Boolean = false
+    private var activeStreamingWavFile: File? = null
 
     private val enginesMap: Map<String, SttEngine> by lazy {
         mapOf(
@@ -277,6 +283,7 @@ class SttViewModel @JvmOverloads constructor(
 
         // Only open AudioRecorder when the selected engine needs raw PCM or a WAV file (e.g. Vosk, Whisper, Gemini).
         // Android STT opens its own SpeechRecognizer audio stream and MUST NOT compete with AudioRecorder.
+        activeStreamingWavFile = null
         if (engine.requiresAudioRecorder()) {
             audioRecorder.pcmCallback = if (engine.supportsStreaming()) {
                 { buf, read -> engine.onPcmBuffer(buf, read) }
@@ -284,7 +291,11 @@ class SttViewModel @JvmOverloads constructor(
                 null
             }
             val startRes = audioRecorder.start()
-            if (startRes.isFailure) {
+            if (startRes.isSuccess) {
+                if (engine.supportsStreaming()) {
+                    activeStreamingWavFile = startRes.getOrNull()
+                }
+            } else {
                 if (engine.supportsStreaming()) {
                     engine.release()
                 }
@@ -317,7 +328,10 @@ class SttViewModel @JvmOverloads constructor(
 
         if (engine.supportsStreaming()) {
             if (engine.requiresAudioRecorder()) {
-                audioRecorder.stop()
+                val stoppedFile = audioRecorder.stop()
+                if (stoppedFile != null) {
+                    activeStreamingWavFile = stoppedFile
+                }
                 audioRecorder.pcmCallback = null
             }
             _statusDetail.value = null
@@ -335,6 +349,7 @@ class SttViewModel @JvmOverloads constructor(
                 }
                 return
             }
+            val app = getApplication<Application>()
             _statusDetail.value = null
             _sttStatus.value = SttStatus.TRANSCRIBING
             viewModelScope.launch(ioDispatcher) {
@@ -354,16 +369,23 @@ class SttViewModel @JvmOverloads constructor(
                             saveTranscription(cleaned, engine.displayName, capturedDurationSecs, source = "app")
                         }
                         _liveTranscript.value = cleaned
+                        _lastResultEngineName.value = engine.displayName
                         _matchError.value = null
-                        _pendingRetry.value = null
+                        val previousPending = _pendingRetry.value?.file
+                        RecordingsCleanup.deleteTranscribedWavIfManaged(app.cacheDir, recordedFile, previousPending)
                         _sttStatus.value = SttStatus.IDLE
                     } else {
-                        _matchError.value = GeminiApiException.EmptyResponse().localizedMessage(uiLanguage.value)
+                        _matchError.value = formatEmptyResponseError(engine.id)
                         _sttStatus.value = SttStatus.NO_SPEECH
+                        RecordingsCleanup.deleteTranscribedWavIfManaged(app.cacheDir, recordedFile, _pendingRetry.value?.file)
                     }
                 }.onFailure { ex ->
                     _matchError.value = formatEngineError(ex)
-                    _sttStatus.value = SttStatus.ERROR
+                    _sttStatus.value = if (ex is WhisperApiException.EmptyResponse || ex is GeminiApiException.EmptyResponse) {
+                        SttStatus.NO_SPEECH
+                    } else {
+                        SttStatus.ERROR
+                    }
                     if (engine.id == "whisper_api" || engine.id == "gemini_cloud") {
                         _pendingRetry.value = PendingAudioRetry(
                             file = recordedFile,
@@ -371,6 +393,8 @@ class SttViewModel @JvmOverloads constructor(
                             language = lang,
                             engineId = engine.id
                         )
+                    } else {
+                        RecordingsCleanup.deleteTranscribedWavIfManaged(app.cacheDir, recordedFile, _pendingRetry.value?.file)
                     }
                 }
             }
@@ -400,8 +424,19 @@ class SttViewModel @JvmOverloads constructor(
         _isListening.value = false
         _statusDetail.value = null
 
+        val streamingFile = activeStreamingWavFile
+        activeStreamingWavFile = null
+        if (streamingFile != null) {
+            RecordingsCleanup.deleteTranscribedWavIfManaged(
+                getApplication<Application>().cacheDir,
+                streamingFile,
+                _pendingRetry.value?.file
+            )
+        }
+
         if (cleaned.isNotEmpty()) {
             _liveTranscript.value = cleaned
+            _lastResultEngineName.value = engine.displayName
             _matchError.value = null
             _sttStatus.value = SttStatus.IDLE
             durationToSave?.let { secs ->
@@ -414,6 +449,15 @@ class SttViewModel @JvmOverloads constructor(
 
     private fun handleStreamingError(sessionId: Long, errorMsg: String) {
         if (!isActiveSession(sessionId)) return
+        val streamingFile = activeStreamingWavFile
+        activeStreamingWavFile = null
+        if (streamingFile != null) {
+            RecordingsCleanup.deleteTranscribedWavIfManaged(
+                getApplication<Application>().cacheDir,
+                streamingFile,
+                _pendingRetry.value?.file
+            )
+        }
         _isListening.value = false
         _statusDetail.value = null
         _sttStatus.value = SttStatus.ERROR
@@ -438,6 +482,7 @@ class SttViewModel @JvmOverloads constructor(
     fun retryPendingAudio() {
         val pending = _pendingRetry.value ?: return
         val engine = enginesMap[pending.engineId] ?: whisperApiEngine
+        val app = getApplication<Application>()
         _pendingRetry.value = null
         _matchError.value = null
         _statusDetail.value = null
@@ -449,15 +494,22 @@ class SttViewModel @JvmOverloads constructor(
                 if (cleaned.isNotEmpty()) {
                     saveTranscription(cleaned, engine.displayName, pending.durationSecs, source = "app")
                     _liveTranscript.value = cleaned
+                    _lastResultEngineName.value = engine.displayName
                     _matchError.value = null
                     _sttStatus.value = SttStatus.IDLE
+                    RecordingsCleanup.deleteTranscribedWavIfManaged(app.cacheDir, pending.file, null)
                 } else {
-                    _matchError.value = GeminiApiException.EmptyResponse().localizedMessage(uiLanguage.value)
+                    _matchError.value = formatEmptyResponseError(engine.id)
                     _sttStatus.value = SttStatus.NO_SPEECH
+                    RecordingsCleanup.deleteTranscribedWavIfManaged(app.cacheDir, pending.file, null)
                 }
             }.onFailure { ex ->
                 _matchError.value = formatEngineError(ex)
-                _sttStatus.value = SttStatus.ERROR
+                _sttStatus.value = if (ex is WhisperApiException.EmptyResponse || ex is GeminiApiException.EmptyResponse) {
+                    SttStatus.NO_SPEECH
+                } else {
+                    SttStatus.ERROR
+                }
                 _pendingRetry.value = pending
             }
         }
@@ -475,9 +527,28 @@ class SttViewModel @JvmOverloads constructor(
             _sttStatus.value = SttStatus.IDLE
         }
         if (pending != null) {
-            try {
-                if (pending.file.exists()) pending.file.delete()
-            } catch (_: Exception) {}
+            RecordingsCleanup.deleteTranscribedWavIfManaged(
+                getApplication<Application>().cacheDir,
+                pending.file,
+                null
+            )
+        }
+    }
+
+    private fun formatEmptyResponseError(engineId: String): String {
+        val lang = uiLanguage.value
+        val isEn = lang.equals("en", ignoreCase = true)
+        return when (engineId) {
+            "whisper_api" -> {
+                val ex = WhisperApiException.EmptyResponse()
+                if (isEn) ex.messageEn else ex.messageEs
+            }
+            "whisper_cpp" -> {
+                if (isEn) "No speech was detected in the audio or Whisper returned an empty response."
+                else "No se detectó voz en el audio o Whisper devolvió una respuesta vacía."
+            }
+            "gemini_cloud" -> GeminiApiException.EmptyResponse().localizedMessage(lang)
+            else -> if (isEn) "No speech detected in the audio." else "No se detectó voz en el audio."
         }
     }
 
@@ -485,8 +556,8 @@ class SttViewModel @JvmOverloads constructor(
         val lang = uiLanguage.value
         return when (ex) {
             is GeminiApiException -> ex.localizedMessage(lang)
-            is WhisperApiException -> if (lang == "en") ex.messageEn else ex.messageEs
-            else -> ex.localizedMessage ?: if (lang == "en") "STT Error" else "Error STT"
+            is WhisperApiException -> if (lang.equals("en", ignoreCase = true)) ex.messageEn else ex.messageEs
+            else -> ex.localizedMessage ?: if (lang.equals("en", ignoreCase = true)) "STT Error" else "Error STT"
         }
     }
 
@@ -504,8 +575,17 @@ class SttViewModel @JvmOverloads constructor(
             _statusDetail.value = null
             _sttStatus.value = SttStatus.DECODING
 
-            val tempSourceFile = File(app.cacheDir, "recordings/imported_source_${System.currentTimeMillis()}_$filename")
-            val targetWavFile = File(app.cacheDir, "recordings/decoded_${System.currentTimeMillis()}.wav")
+            val tempSourceFile = RecordingsCleanup.createSafeTempImportFile(
+                cacheDir = app.cacheDir,
+                prefix = "imported_source_${System.currentTimeMillis()}_",
+                rawFilename = filename
+            )
+            val targetWavFile = RecordingsCleanup.createSafeTempImportFile(
+                cacheDir = app.cacheDir,
+                prefix = "decoded_",
+                rawFilename = "${System.currentTimeMillis()}.wav"
+            )
+            var generatedSegments: List<File> = emptyList()
 
             try {
                 tempSourceFile.parentFile?.mkdirs()
@@ -529,6 +609,7 @@ class SttViewModel @JvmOverloads constructor(
                 )
 
                 val segments = AudioDecoder.splitWavIfNecessary(decodedInfo.wavFile, 300, 3)
+                generatedSegments = segments
                 val fullTranscription = StringBuilder()
                 val totalDurationSecs = (decodedInfo.durationUs / 1_000_000L).coerceAtLeast(1L)
 
@@ -552,10 +633,12 @@ class SttViewModel @JvmOverloads constructor(
                 if (finalText.isNotBlank()) {
                     saveTranscription(finalText, engine.displayName, totalDurationSecs, source = "file")
                     _liveTranscript.value = finalText
+                    _lastResultEngineName.value = engine.displayName
                     _statusDetail.value = null
                     _sttStatus.value = SttStatus.IDLE
                 } else {
                     _statusDetail.value = null
+                    _matchError.value = formatEmptyResponseError(engine.id)
                     _sttStatus.value = SttStatus.NO_SPEECH
                 }
             } catch (_: CancellationException) {
@@ -567,15 +650,21 @@ class SttViewModel @JvmOverloads constructor(
                 _matchError.value = "Formato no soportado: ${ex.detectedFormat}. ${ex.message}"
             } catch (e: Exception) {
                 _statusDetail.value = null
-                _sttStatus.value = SttStatus.ERROR
+                _sttStatus.value = if (e is WhisperApiException.EmptyResponse || e is GeminiApiException.EmptyResponse) {
+                    SttStatus.NO_SPEECH
+                } else {
+                    SttStatus.ERROR
+                }
                 _matchError.value = formatEngineError(e)
             } finally {
                 _progressBar.value = null
                 _isFileTranscribing.value = false
-                try {
-                    if (tempSourceFile.exists()) tempSourceFile.delete()
-                    if (targetWavFile.exists()) targetWavFile.delete()
-                } catch (_: Exception) {}
+                val pendingFile = _pendingRetry.value?.file
+                RecordingsCleanup.deleteTranscribedWavIfManaged(app.cacheDir, tempSourceFile, pendingFile)
+                RecordingsCleanup.deleteTranscribedWavIfManaged(app.cacheDir, targetWavFile, pendingFile)
+                generatedSegments.forEach { seg ->
+                    RecordingsCleanup.deleteTranscribedWavIfManaged(app.cacheDir, seg, pendingFile)
+                }
             }
         }
     }

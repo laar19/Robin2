@@ -1,27 +1,41 @@
 package com.robin.app
 
 import android.app.Application
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
 import androidx.test.core.app.ApplicationProvider
 import com.robin.app.speech.ModelDownloadManager
 import com.robin.app.ui.screens.SettingsScreen
 import com.robin.app.ui.screens.SttScreen
 import com.robin.app.ui.theme.MyApplicationTheme
+import com.robin.app.viewmodel.HistoryViewModel
 import com.robin.app.viewmodel.SettingsViewModel
 import com.robin.app.viewmodel.SttViewModel
+import com.robin.app.viewmodel.TtsViewModel
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -36,6 +50,9 @@ class RobinComposeUiTest {
         // Ensure vosk_es is deleted so it is not installed
         ModelDownloadManager.deleteModel(app, "vosk_es")
         ModelDownloadManager.deleteModel(app, "vosk_en")
+        ModelDownloadManager.deleteModel(app, ModelDownloadManager.WHISPER_TINY)
+        ModelDownloadManager.deleteModel(app, ModelDownloadManager.PIPER_ES)
+        ModelDownloadManager.deleteModel(app, ModelDownloadManager.PIPER_EN)
 
         val sttViewModel = SttViewModel(app)
 
@@ -56,6 +73,10 @@ class RobinComposeUiTest {
             .assertIsDisplayed()
         composeTestRule.onNodeWithText("Descargar Vosk (es)", substring = true)
             .assertIsDisplayed()
+
+        // Ready Offline badge should NOT appear when no local model is installed
+        composeTestRule.onNodeWithText("Ready Offline").assertDoesNotExist()
+        composeTestRule.onNodeWithText("Listo Offline").assertDoesNotExist()
     }
 
     @Test
@@ -80,7 +101,12 @@ class RobinComposeUiTest {
         apiKeyNode.assertIsDisplayed()
         apiKeyNode.assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
 
-        // 2. Click visibility toggle and verify password masking is removed
+        // 2. Verify Whisper Model field is also visible in Settings
+        val whisperModelNode = composeTestRule.onNodeWithTag("whisper_model_input")
+        whisperModelNode.performScrollTo()
+        whisperModelNode.assertIsDisplayed()
+
+        // 3. Click visibility toggle and verify password masking is removed
         val toggleButton = composeTestRule.onNodeWithTag("toggle_whisper_key_visibility")
         toggleButton.performScrollTo()
         toggleButton.assertIsDisplayed()
@@ -88,5 +114,80 @@ class RobinComposeUiTest {
         composeTestRule.waitForIdle()
 
         apiKeyNode.assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Password))
+    }
+
+    @Test
+    fun testSettingsButtonAccessibleAt320dpWithLargeFontAndNavigatesToSettings() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val sttViewModel = SttViewModel(app)
+        val ttsViewModel = TtsViewModel(app)
+        val historyViewModel = HistoryViewModel(app)
+        val settingsViewModel = SettingsViewModel(app)
+
+        composeTestRule.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalDensity provides Density(density = baseDensity.density, fontScale = 1.6f)
+            ) {
+                MyApplicationTheme {
+                    Box(modifier = Modifier.width(320.dp)) {
+                        RobinAppNavigation(
+                            sttViewModel = sttViewModel,
+                            ttsViewModel = ttsViewModel,
+                            historyViewModel = historyViewModel,
+                            settingsViewModel = settingsViewModel
+                        )
+                    }
+                }
+            }
+        }
+
+        composeTestRule.waitForIdle()
+
+        val settingsButton = composeTestRule.onNodeWithTag("settings_button")
+        settingsButton.assertIsDisplayed()
+
+        val bounds = settingsButton.getBoundsInRoot()
+        assertTrue(
+            "Settings button width must be >= 48.dp at 320dp screen & 1.6x fontScale, was ${bounds.width}",
+            bounds.width >= 47.9.dp
+        )
+        assertTrue(
+            "Settings button height must be >= 48.dp at 320dp screen & 1.6x fontScale, was ${bounds.height}",
+            bounds.height >= 47.9.dp
+        )
+
+        settingsButton.performClick()
+        composeTestRule.waitForIdle()
+
+        // Confirm navigation to SettingsScreen succeeded
+        composeTestRule.onNodeWithTag("whisper_api_key_input")
+            .performScrollTo()
+            .assertIsDisplayed()
+    }
+
+    @Test
+    fun testReadyOfflineBadgeShownWhenLocalModelInstalled() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val whisperDir = ModelDownloadManager.getModelDirectory(app, ModelDownloadManager.WHISPER_TINY).apply { mkdirs() }
+        val marker = File(whisperDir, "installed.json").apply {
+            writeText("""{"id":"${ModelDownloadManager.WHISPER_TINY}","installedAt":1700000000000}""")
+        }
+
+        try {
+            val sttViewModel = SttViewModel(app)
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    SttScreen(viewModel = sttViewModel, onNavigateToSettings = {})
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            composeTestRule.onNodeWithText("Listo Offline")
+                .assertIsDisplayed()
+        } finally {
+            marker.delete()
+            whisperDir.deleteRecursively()
+        }
     }
 }

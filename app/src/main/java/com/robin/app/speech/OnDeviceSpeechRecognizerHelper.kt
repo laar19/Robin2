@@ -105,7 +105,7 @@ class OnDeviceSpeechRecognizerHelper(
                     val errorMsg = mapErrorCode(error)
                     val fallback = lastPartialText
                     lastPartialText = ""
-                    Log.e(TAG, "Speech error code $error: $errorMsg, fallback='$fallback'")
+                    Log.e(TAG, "Speech error code $error: $errorMsg (fallbackChars=${fallback.length})")
                     listener.onError(error, errorMsg, fallback)
                 }
 
@@ -113,7 +113,7 @@ class OnDeviceSpeechRecognizerHelper(
                     isListening = false
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val resultText = matches?.firstOrNull() ?: lastPartialText
-                    Log.d(TAG, "onResults: $resultText")
+                    Log.d(TAG, "onResults received (${resultText.length} chars)")
                     listener.onFinalResult(resultText)
                     lastPartialText = ""
                 }
@@ -128,7 +128,7 @@ class OnDeviceSpeechRecognizerHelper(
                         currentText
                     }
                     lastPartialText = currentText
-                    Log.d(TAG, "onPartialResult: $currentText (diff: $diff)")
+                    Log.d(TAG, "onPartialResult updated (${currentText.length} chars, +${diff.length})")
                     listener.onPartialResult(currentText, diff)
                 }
 

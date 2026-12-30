@@ -22,7 +22,10 @@ import kotlinx.coroutines.flow.first
  * Clean dependency injection container providing single, shared instances of database,
  * repositories, secure storage, and speech engines across ViewModels and background services.
  */
-class AppContainer(val application: Application) {
+class AppContainer(
+    val application: Application,
+    private val secureStorageOverride: SecureStorage? = null
+) {
 
     // Database & Repositories
     val database: AppDatabase by lazy {
@@ -38,7 +41,7 @@ class AppContainer(val application: Application) {
     }
 
     val secureStorage: SecureStorage by lazy {
-        SecureStorage(application)
+        secureStorageOverride ?: SecureStorage(application)
     }
 
     // Speech Managers & Engines
@@ -61,8 +64,8 @@ class AppContainer(val application: Application) {
     val whisperApiEngine: WhisperApiEngine by lazy {
         WhisperApiEngine(
             apiKeyProvider = { secureStorage.getDecrypted("whisper_api_key", "") },
-            endpointProvider = { "https://api.openai.com/v1/audio/transcriptions" }, // overridable dynamically
-            modelNameProvider = { "whisper-1" },
+            endpointProvider = { settingsRepository.userSettingsFlow.first().whisperApiEndpoint },
+            modelNameProvider = { settingsRepository.userSettingsFlow.first().sttModelName },
             isNetworkAvailableProvider = { isNetworkAvailable() }
         )
     }

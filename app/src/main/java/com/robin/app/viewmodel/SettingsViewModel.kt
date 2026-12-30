@@ -158,9 +158,9 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         val endpoint = userSettings.value.whisperApiEndpoint
         if (!WhisperApiClient.validateEndpoint(endpoint)) {
             _testConnectionResult.value = if (uiLang == "en")
-                "Error: Endpoint must use HTTPS."
+                "Error: ${WhisperApiException.InsecureEndpoint(endpoint).messageEn}"
             else
-                "Error: El endpoint debe usar HTTPS."
+                "Error: ${WhisperApiException.InsecureEndpoint(endpoint).messageEs}"
             return
         }
 
@@ -179,11 +179,11 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 model = userSettings.value.sttModelName
             )
             _isTestingConnection.value = false
-            result.onSuccess { (code, body) ->
+            result.onSuccess { (code, _) ->
                 _testConnectionResult.value = if (code in 200..299) {
                     if (uiLang == "en") "Success (HTTP $code): Connection verified!" else "Éxito (HTTP $code): ¡Conexión verificada!"
                 } else {
-                    "HTTP $code: ${body.take(100)}"
+                    if (uiLang == "en") "Error: Server returned HTTP $code" else "Error: El servidor devolvió HTTP $code"
                 }
             }.onFailure { ex ->
                 val msg = if (ex is WhisperApiException) {

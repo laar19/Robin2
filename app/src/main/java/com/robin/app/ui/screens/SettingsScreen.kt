@@ -181,7 +181,24 @@ fun SettingsScreen(
                         value = settings.whisperApiEndpoint,
                         onValueChange = { viewModel.setWhisperApiEndpoint(it) },
                         label = { Text("Whisper Endpoint") },
-                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("whisper_endpoint_input"),
+                        shape = RoundedCornerShape(10.dp)
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedTextField(
+                        value = settings.sttModelName,
+                        onValueChange = { viewModel.setSttModelName(it) },
+                        label = { Text(if (uiLanguage == "en") "Whisper Model" else "Modelo Whisper") },
+                        placeholder = { Text("whisper-1") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("whisper_model_input"),
                         shape = RoundedCornerShape(10.dp)
                     )
 

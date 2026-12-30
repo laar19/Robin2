@@ -70,7 +70,10 @@ fun SttScreen(
         uri?.let {
             try {
                 context.contentResolver.openInputStream(it)?.use { stream ->
-                    val filename = it.lastPathSegment ?: "media_file"
+                    val filename = com.robin.app.audio.RecordingsCleanup.sanitizeFilename(
+                        it.lastPathSegment,
+                        fallbackBaseName = "media_file"
+                    )
                     viewModel.processImportedFile(stream, filename)
                 }
             } catch (e: Exception) {
@@ -187,6 +190,7 @@ fun SttScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             // Native Engines Status Card
+            val hasAnyLocalModel = isVoskDownloaded || isWhisperDownloaded || isPiperDownloaded
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = Color(0xFFD4E8E0)),
@@ -200,24 +204,26 @@ fun SttScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Native Engines",
+                            text = if (uiLanguage == "en") "Native Engines" else "Motores Nativos",
                             style = MaterialTheme.typography.labelLarge.copy(
                                 fontWeight = FontWeight.Bold,
                                 color = Color(0xFF334155),
                                 letterSpacing = (-0.3).sp
                             )
                         )
-                        Surface(
-                            color = Color.White.copy(alpha = 0.6f),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Text(
-                                text = "Ready Offline",
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color(0xFF047857),
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                            )
+                        if (hasAnyLocalModel) {
+                            Surface(
+                                color = Color.White.copy(alpha = 0.6f),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text(
+                                    text = if (uiLanguage == "en") "Ready Offline" else "Listo Offline",
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF047857),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
                         }
                     }
 
@@ -225,12 +231,12 @@ fun SttScreen(
 
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            EngineListItem(name = "Vosk STT", downloaded = isVoskDownloaded, modifier = Modifier.weight(1f))
-                            EngineListItem(name = "Whisper Tiny", downloaded = isWhisperDownloaded, modifier = Modifier.weight(1f))
+                            EngineListItem(name = "Vosk STT", downloaded = isVoskDownloaded, uiLanguage = uiLanguage, modifier = Modifier.weight(1f))
+                            EngineListItem(name = "Whisper Tiny", downloaded = isWhisperDownloaded, uiLanguage = uiLanguage, modifier = Modifier.weight(1f))
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            EngineListItem(name = "Piper TTS", downloaded = isPiperDownloaded, modifier = Modifier.weight(1f))
-                            EngineListItem(name = "Android STT", downloaded = true, modifier = Modifier.weight(1f))
+                            EngineListItem(name = "Piper TTS", downloaded = isPiperDownloaded, uiLanguage = uiLanguage, modifier = Modifier.weight(1f))
+                            EngineListItem(name = "Android STT", downloaded = true, uiLanguage = uiLanguage, modifier = Modifier.weight(1f))
                         }
                     }
                 }
@@ -378,6 +384,11 @@ fun SttScreen(
             CleanPulsatingSoundwaves(isPulsing = isListening, rmsLevel = rmsLevel)
 
             // Results container
+            val lastResultEngineName by viewModel.lastResultEngineName.collectAsStateWithLifecycle()
+            val activeEngineDisplay = remember(currentEngine) { viewModel.getActiveSttEngine().displayName }
+            val resultBannerEngine = (lastResultEngineName ?: activeEngineDisplay).uppercase()
+            val resultPrefix = if (uiLanguage == "en") "LATEST RESULT" else "ÚLTIMO RESULTADO"
+
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -388,7 +399,7 @@ fun SttScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "LATEST RESULT • OFFLINE ENGINE",
+                        text = "$resultPrefix • $resultBannerEngine",
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary,
@@ -396,7 +407,13 @@ fun SttScreen(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = liveTranscript.ifBlank { "Presiona grabar o ingresa archivos de audio para transcribir localmente." },
+                        text = liveTranscript.ifBlank {
+                            if (uiLanguage == "en") {
+                                "Tap record or import audio/video files to transcribe."
+                            } else {
+                                "Presiona grabar o importa archivos de audio para transcribir."
+                            }
+                        },
                         style = MaterialTheme.typography.bodyMedium.copy(
                             lineHeight = 20.sp,
                             color = if (liveTranscript.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f) else MaterialTheme.colorScheme.onSurface

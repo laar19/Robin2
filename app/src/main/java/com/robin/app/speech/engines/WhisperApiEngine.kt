@@ -7,8 +7,8 @@ import java.io.File
 
 class WhisperApiEngine(
     private val apiKeyProvider: () -> String,
-    private val endpointProvider: () -> String,
-    private val modelNameProvider: () -> String,
+    private val endpointProvider: suspend () -> String,
+    private val modelNameProvider: suspend () -> String,
     private val isNetworkAvailableProvider: () -> Boolean
 ) : SttEngine {
 
@@ -18,24 +18,32 @@ class WhisperApiEngine(
     override fun supportsStreaming(): Boolean = false
 
     override fun isAvailable(context: Context, lang: String): Boolean {
-        return apiKeyProvider().isNotBlank() && isNetworkAvailableProvider()
+        val key = apiKeyProvider().trim()
+        return key.isNotBlank() && key != "YOUR_API_KEY"
     }
 
     override suspend fun transcribe(file: File, lang: String): Result<String> {
         val key = apiKeyProvider().trim()
         if (key.isBlank() || key == "YOUR_API_KEY") {
-            return Result.failure(WhisperApiException.InvalidKey(401, "API Key de Whisper no configurada"))
+            return Result.failure(WhisperApiException.InvalidKey(401))
+        }
+
+        val endpoint = endpointProvider().trim()
+        if (!WhisperApiClient.validateEndpoint(endpoint)) {
+            return Result.failure(WhisperApiException.InsecureEndpoint(endpoint))
         }
 
         if (!isNetworkAvailableProvider()) {
             return Result.failure(WhisperApiException.NoNetwork())
         }
 
+        val model = modelNameProvider().trim().ifBlank { "whisper-1" }
+
         return WhisperApiClient.transcribeAudio(
             file = file,
             apiKey = key,
-            endpointUrl = endpointProvider(),
-            model = modelNameProvider(),
+            endpointUrl = endpoint,
+            model = model,
             language = lang
         )
     }

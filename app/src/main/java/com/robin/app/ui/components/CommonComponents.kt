@@ -18,7 +18,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.robin.app.MainActivity.RobinTranslations
@@ -41,7 +43,11 @@ fun RobinHeaderSection(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = "Robin",
@@ -49,7 +55,9 @@ fun RobinHeaderSection(
                             fontWeight = FontWeight.Black,
                             letterSpacing = (-0.5).sp
                         ),
-                        color = MaterialTheme.colorScheme.primary
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Surface(
@@ -61,12 +69,15 @@ fun RobinHeaderSection(
                             fontSize = 10.sp,
                             fontWeight = FontWeight.ExtraBold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
                 }
                 Text(
                     text = RobinTranslations.get("app_subtitle", uiLanguage),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodySmall.copy(
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
                     )
@@ -77,7 +88,8 @@ fun RobinHeaderSection(
                 // Status Pill
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.widthIn(max = 120.dp)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -100,17 +112,25 @@ fun RobinHeaderSection(
                             text = statusText,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.width(4.dp))
 
-                IconButton(onClick = onSettingsClick) {
+                IconButton(
+                    onClick = onSettingsClick,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("settings_button")
+                ) {
                     Icon(
                         imageVector = Icons.Default.Settings,
-                        contentDescription = "Configuración",
+                        contentDescription = if (uiLanguage == "en") "Settings" else "Configuración",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -169,9 +189,15 @@ fun CleanPulsatingSoundwaves(isPulsing: Boolean, rmsLevel: Float) {
 }
 
 @Composable
-fun EngineListItem(name: String, downloaded: Boolean, modifier: Modifier = Modifier) {
+fun EngineListItem(
+    name: String,
+    downloaded: Boolean,
+    uiLanguage: String = "es",
+    modifier: Modifier = Modifier
+) {
     val statusColor = if (downloaded) Color(0xFF059669) else Color(0xFFD97706)
-    val statusLabel = if (downloaded) " ✓" else " (cloud)"
+    val notDownloadedLabel = if (uiLanguage.equals("en", ignoreCase = true)) "not downloaded" else "sin descargar"
+    val statusLabel = if (downloaded) " ✓" else " ($notDownloadedLabel)"
     Surface(
         color = Color.White.copy(alpha = 0.4f),
         shape = RoundedCornerShape(16.dp),
@@ -191,7 +217,9 @@ fun EngineListItem(name: String, downloaded: Boolean, modifier: Modifier = Modif
                 text = "$name$statusLabel",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
-                color = Color(0xFF1E293B)
+                color = Color(0xFF1E293B),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

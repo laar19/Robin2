@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.robin.app.MainActivity.RobinTranslations
+import com.robin.app.speech.SttStatus
 import com.robin.app.ui.components.CleanPulsatingSoundwaves
 import com.robin.app.ui.components.EngineListItem
 import com.robin.app.ui.components.RobinHeaderSection
@@ -51,7 +52,11 @@ fun SttScreen(
 ) {
     val context = LocalContext.current
     val uiLanguage by viewModel.uiLanguage.collectAsStateWithLifecycle()
-    val statusLabel by viewModel.statusLabel.collectAsStateWithLifecycle()
+    val sttStatus by viewModel.sttStatus.collectAsStateWithLifecycle()
+    val statusDetail by viewModel.statusDetail.collectAsStateWithLifecycle()
+    val statusLabel = remember(sttStatus, statusDetail, uiLanguage) {
+        formatSttStatusLabel(sttStatus, statusDetail, uiLanguage)
+    }
     val isListening by viewModel.isListening.collectAsStateWithLifecycle()
     val liveTranscript by viewModel.liveTranscript.collectAsStateWithLifecycle()
     val matchError by viewModel.matchError.collectAsStateWithLifecycle()
@@ -457,7 +462,7 @@ fun SttScreen(
                     }
                 }
 
-                if (liveTranscript.isNotBlank() && liveTranscript != "Listo para hablar..." && liveTranscript != "Escuchando...") {
+                if (liveTranscript.isNotBlank()) {
                     Button(
                         onClick = {
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -476,5 +481,29 @@ fun SttScreen(
                 }
             }
         }
+    }
+}
+
+fun formatSttStatusLabel(status: SttStatus, detail: String?, uiLanguage: String): String {
+    val isEn = uiLanguage.equals("en", ignoreCase = true)
+    return when (status) {
+        SttStatus.IDLE -> if (isEn) "Idle" else "Inactivo"
+        SttStatus.READY_TO_SPEAK -> if (isEn) "Ready to speak" else "Listo para hablar"
+        SttStatus.LISTENING -> if (isEn) "Listening..." else "Escuchando..."
+        SttStatus.PROCESSING -> if (isEn) "Processing..." else "Procesando..."
+        SttStatus.TRANSCRIBING -> if (detail != null) {
+            if (isEn) "Transcribing part $detail..." else "Transcribiendo parte $detail..."
+        } else {
+            if (isEn) "Transcribing..." else "Transcribiendo..."
+        }
+        SttStatus.DOWNLOADING -> if (isEn) "Downloading..." else "Descargando..."
+        SttStatus.DECODING -> if (detail != null) {
+            if (isEn) "Decoding ($detail)..." else "Decodificando ($detail)..."
+        } else {
+            if (isEn) "Decoding media..." else "Decodificando archivo..."
+        }
+        SttStatus.CANCELLED -> if (isEn) "Cancelled" else "Cancelado"
+        SttStatus.NO_SPEECH -> if (isEn) "No speech detected" else "Sin voz detectada"
+        SttStatus.ERROR -> if (isEn) "STT Error" else "Error STT"
     }
 }

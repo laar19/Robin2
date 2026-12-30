@@ -39,7 +39,7 @@ import kotlin.math.sqrt
 class AudioRecorder(
     private val context: Context,
     private val maxDurationMs: Long = 10 * 60 * 1000L // 10 minutes limit
-) {
+) : AudioCaptureController {
         companion object {
             private const val TAG = "AudioRecorder"
             const val SAMPLE_RATE = 16000
@@ -138,7 +138,7 @@ class AudioRecorder(
     private var recordScope = CoroutineScope(Dispatchers.IO)
 
     private val _rmsLevel = MutableStateFlow(0f)
-    val rmsLevel: StateFlow<Float> = _rmsLevel.asStateFlow()
+    override val rmsLevel: StateFlow<Float> = _rmsLevel.asStateFlow()
 
     private val _isRecording = MutableStateFlow(false)
     val isRecording: StateFlow<Boolean> = _isRecording.asStateFlow()
@@ -152,14 +152,14 @@ class AudioRecorder(
     /**
      * Optional callback invoked with real-time PCM buffers for live streaming speech recognition (Vosk).
      */
-    var pcmCallback: ((buffer: ShortArray, readSize: Int) -> Unit)? = null
+    override var pcmCallback: ((buffer: ShortArray, readSize: Int) -> Unit)? = null
 
     /**
      * Starts recording audio to a WAV file in context.cacheDir/recordings/.
      * @return Result.success with output File, or Result.failure with descriptive exception.
      */
     @Synchronized
-    fun start(): Result<File> {
+    override fun start(): Result<File> {
         if (_isRecording.value) {
             return Result.failure(IllegalStateException("La grabación ya está en curso / Recording is already in progress"))
         }
@@ -296,7 +296,7 @@ class AudioRecorder(
      * Stops the ongoing recording and returns the final WAV File.
      */
     @Synchronized
-    fun stop(): File? {
+    override fun stop(): File? {
         if (!_isRecording.value) return currentOutputFile
 
         _isRecording.value = false
@@ -330,7 +330,7 @@ class AudioRecorder(
      * Cancels recording and deletes the partial file.
      */
     @Synchronized
-    fun cancel() {
+    override fun cancel() {
         _isRecording.value = false
         _rmsLevel.value = 0f
         _durationMs.value = 0L

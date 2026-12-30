@@ -107,9 +107,13 @@ android {
     getByName("debug").assets.directories.add("$projectDir/schemas")
   }
 
+  val isReleaseTask = gradle.startParameter.taskNames.any {
+    it.contains("Release", ignoreCase = true)
+  }
+
   splits {
     abi {
-      isEnable = true
+      isEnable = isReleaseTask
       reset()
       include("arm64-v8a", "armeabi-v7a", "x86_64")
       isUniversalApk = true

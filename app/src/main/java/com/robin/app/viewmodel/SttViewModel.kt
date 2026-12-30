@@ -1,24 +1,22 @@
 package com.robin.app.viewmodel
 
 import android.app.Application
-import android.content.Context
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.robin.app.RobinApplication
 import com.robin.app.api.GeminiApiException
 import com.robin.app.api.WhisperApiException
+import com.robin.app.audio.AudioCaptureController
 import com.robin.app.audio.AudioDecoder
 import com.robin.app.audio.AudioRecorder
 import com.robin.app.audio.UnsupportedAudioFormatException
 import com.robin.app.data.TranscriptionItem
 import com.robin.app.data.TranscriptionRepository
-import com.robin.app.speech.MemoryUtils
 import com.robin.app.speech.ModelDownloadManager
 import com.robin.app.speech.ModelState
 import com.robin.app.speech.SpeechManager
+import com.robin.app.speech.SttStatus
 import com.robin.app.speech.engines.AndroidSttEngine
 import com.robin.app.speech.engines.GeminiSttEngine
 import com.robin.app.speech.engines.SttEngine
@@ -26,6 +24,7 @@ import com.robin.app.speech.engines.VoskEngine
 import com.robin.app.speech.engines.WhisperApiEngine
 import com.robin.app.speech.engines.WhisperLocalEngine
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
@@ -42,28 +41,49 @@ data class PendingAudioRetry(
     val engineId: String = "whisper_api"
 )
 
-class SttViewModel(application: Application) : AndroidViewModel(application) {
+class SttViewModel @JvmOverloads constructor(
+    application: Application,
+    audioCaptureOverride: AudioCaptureController? = null,
+    androidSttEngineOverride: SttEngine? = null,
+    voskEngineOverride: SttEngine? = null,
+    private val repositoryOverride: TranscriptionRepository? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    observeCatalogUpdates: Boolean = true
+) : AndroidViewModel(application) {
+
     private val TAG = "SttViewModel"
 
     private val container = (application as RobinApplication).container
-    private val repository: TranscriptionRepository = container.transcriptionRepository
+    private val repository: TranscriptionRepository = repositoryOverride ?: container.transcriptionRepository
     private val speechManager: SpeechManager = container.speechManager
     private val settingsRepo = container.settingsRepository
     private val secureStorage = container.secureStorage
 
     // Engines
-    val voskEngine: VoskEngine = container.voskEngine
+    val voskEngine: SttEngine = voskEngineOverride ?: container.voskEngine
     val whisperLocalEngine: WhisperLocalEngine = container.whisperLocalEngine
-    val androidSttEngine: AndroidSttEngine = container.androidSttEngine
+    val androidSttEngine: SttEngine = androidSttEngineOverride ?: container.androidSttEngine
     val whisperApiEngine: WhisperApiEngine = container.whisperApiEngine
     val geminiSttEngine: GeminiSttEngine = container.geminiSttEngine
 
-    val audioRecorder: AudioRecorder = AudioRecorder(application)
+    val audioRecorder: AudioCaptureController = audioCaptureOverride ?: AudioRecorder(application)
     val rmsLevel: StateFlow<Float> = audioRecorder.rmsLevel
 
-    val isListening: StateFlow<Boolean> = speechManager.isListening
-    val liveTranscript: StateFlow<String> = speechManager.textState
-    val matchError: StateFlow<String?> = speechManager.errorState
+    private val _isListening = MutableStateFlow(false)
+    val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
+
+    private val _liveTranscript = MutableStateFlow("")
+    val liveTranscript: StateFlow<String> = _liveTranscript.asStateFlow()
+
+    private val _matchError = MutableStateFlow<String?>(null)
+    val matchError: StateFlow<String?> = _matchError.asStateFlow()
+
+    private val _sttStatus = MutableStateFlow(SttStatus.IDLE)
+    val sttStatus: StateFlow<SttStatus> = _sttStatus.asStateFlow()
+
+    private val _statusDetail = MutableStateFlow<String?>(null)
+    val statusDetail: StateFlow<String?> = _statusDetail.asStateFlow()
 
     // Config states
     val currentLanguage = MutableStateFlow("es")
@@ -82,9 +102,6 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
     private val _progressBar = MutableStateFlow<Float?>(null)
     val progressBar: StateFlow<Float?> = _progressBar.asStateFlow()
 
-    private val _statusLabel = MutableStateFlow("Inactivo")
-    val statusLabel: StateFlow<String> = _statusLabel.asStateFlow()
-
     private val _isFileTranscribing = MutableStateFlow(false)
     val isFileTranscribing: StateFlow<Boolean> = _isFileTranscribing.asStateFlow()
 
@@ -92,7 +109,12 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
     val pendingRetry: StateFlow<PendingAudioRetry?> = _pendingRetry.asStateFlow()
 
     private var fileTranscriptionJob: Job? = null
-    private var recordStartTime: Long = 0L
+
+    private val sessionLock = Any()
+    private var activeSessionId: Long = 0L
+    private var activeSessionStartMs: Long = 0L
+    private var stoppedSessionDurationSecs: Long? = null
+    private var sessionResultSaved: Boolean = false
 
     private val enginesMap: Map<String, SttEngine> by lazy {
         mapOf(
@@ -105,7 +127,6 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     init {
-        // Collect user settings from DataStore
         viewModelScope.launch {
             settingsRepo.userSettingsFlow.collect { settings ->
                 uiLanguage.value = settings.uiLanguage
@@ -114,18 +135,10 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Collect speechManager final results
-        viewModelScope.launch {
-            speechManager.finalResultFlow.collect { finalText ->
-                if (chosenEngine.value == "android_stt" && finalText.isNotBlank() &&
-                    finalText != "Listo para hablar..." && finalText != "Escuchando...") {
-                    saveTranscription(finalText, androidSttEngine.displayName, getCalculatedDurationSecs(), source = "app")
-                }
-            }
+        if (observeCatalogUpdates) {
+            checkModelStatuses()
+            initModelObservers()
         }
-
-        checkModelStatuses()
-        initModelObservers()
     }
 
     fun getActiveSttEngine(): SttEngine {
@@ -154,6 +167,9 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (chosenEngine.value == "whisper_cpp" && newEngineKey != "whisper_cpp") {
             whisperLocalEngine.release()
+        }
+        if (chosenEngine.value == "android_stt" && newEngineKey != "android_stt") {
+            androidSttEngine.release()
         }
         chosenEngine.value = newEngineKey
         viewModelScope.launch {
@@ -186,7 +202,8 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
     fun downloadModel(modelId: String) {
         val app = getApplication<Application>()
         ModelDownloadManager.downloadModel(app, modelId, false)
-        _statusLabel.value = if (uiLanguage.value == "en") "Downloading..." else "Descargando..."
+        _statusDetail.value = null
+        _sttStatus.value = SttStatus.DOWNLOADING
     }
 
     fun startRecording() {
@@ -216,73 +233,141 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 else -> if (uiLanguage.value == "en") "Engine unavailable." else "Motor no disponible."
             }
-            speechManager.setError(msg)
+            _matchError.value = msg
+            _sttStatus.value = SttStatus.ERROR
+            _isListening.value = false
             return
         }
 
-        speechManager.setError(null)
-        recordStartTime = System.currentTimeMillis()
-        _statusLabel.value = if (uiLanguage.value == "en") "Listening..." else "Escuchando..."
+        val mySessionId = synchronized(sessionLock) {
+            activeSessionId++
+            activeSessionStartMs = clock()
+            stoppedSessionDurationSecs = null
+            sessionResultSaved = false
+            activeSessionId
+        }
+
+        // Clear any text/error from prior sessions before subscribing or listening
+        _matchError.value = null
+        _liveTranscript.value = ""
+        _statusDetail.value = null
+        _sttStatus.value = SttStatus.LISTENING
+        _isListening.value = true
 
         if (engine.supportsStreaming()) {
             engine.startStreaming(
                 context = app,
                 lang = lang,
-                onPartialResult = { speechManager.setLiveTranscript(it) },
-                onFinalResult = { text ->
-                    saveTranscription(text, engine.displayName, getCalculatedDurationSecs(), source = "app")
-                    speechManager.setLiveTranscript(text)
+                onPartialResult = { partial ->
+                    if (isActiveSession(mySessionId) && partial.isNotBlank()) {
+                        _liveTranscript.value = partial
+                    }
                 },
-                onError = { speechManager.setError(it) }
+                onFinalResult = { text ->
+                    handleStreamingFinalResult(mySessionId, engine, text)
+                },
+                onError = { errorMsg ->
+                    handleStreamingError(mySessionId, errorMsg)
+                },
+                onStatusChanged = { newStatus ->
+                    handleStreamingStatus(mySessionId, newStatus)
+                }
             )
-            audioRecorder.pcmCallback = { buf, read -> engine.onPcmBuffer(buf, read) }
-            audioRecorder.start()
+        }
+
+        // Only open AudioRecorder when the selected engine needs raw PCM or a WAV file (e.g. Vosk, Whisper, Gemini).
+        // Android STT opens its own SpeechRecognizer audio stream and MUST NOT compete with AudioRecorder.
+        if (engine.requiresAudioRecorder()) {
+            audioRecorder.pcmCallback = if (engine.supportsStreaming()) {
+                { buf, read -> engine.onPcmBuffer(buf, read) }
+            } else {
+                null
+            }
+            val startRes = audioRecorder.start()
+            if (startRes.isFailure) {
+                if (engine.supportsStreaming()) {
+                    engine.release()
+                }
+                audioRecorder.pcmCallback = null
+                _isListening.value = false
+                _sttStatus.value = SttStatus.ERROR
+                _matchError.value = startRes.exceptionOrNull()?.localizedMessage
+                    ?: if (uiLanguage.value == "en") "Could not start microphone." else "No se pudo iniciar el micrófono."
+            }
         } else {
             audioRecorder.pcmCallback = null
-            audioRecorder.start()
         }
     }
 
     fun stopRecording() {
-        val durationSecs = getCalculatedDurationSecs()
-        recordStartTime = 0L
-        val recordedFile = audioRecorder.stop()
         val engine = getActiveSttEngine()
         val lang = currentLanguage.value
+        val capturedDurationSecs = synchronized(sessionLock) {
+            val computed = if (activeSessionStartMs > 0L) {
+                ((clock() - activeSessionStartMs) / 1000L).coerceAtLeast(1L)
+            } else {
+                1L
+            }
+            stoppedSessionDurationSecs = computed
+            computed
+        }
+        val mySessionId = synchronized(sessionLock) { activeSessionId }
+
+        _isListening.value = false
 
         if (engine.supportsStreaming()) {
+            if (engine.requiresAudioRecorder()) {
+                audioRecorder.stop()
+                audioRecorder.pcmCallback = null
+            }
+            _statusDetail.value = null
+            _sttStatus.value = SttStatus.PROCESSING
             engine.stopStreaming()
-            _statusLabel.value = "Inactivo"
         } else {
+            val recordedFile = audioRecorder.stop()
+            audioRecorder.pcmCallback = null
             if (recordedFile == null || !recordedFile.exists()) {
-                speechManager.setError(
-                    if (uiLanguage.value == "en") "Could not obtain recorded audio file." else "No se pudo obtener archivo de grabación."
-                )
+                _sttStatus.value = SttStatus.ERROR
+                _matchError.value = if (uiLanguage.value == "en") {
+                    "Could not obtain recorded audio file."
+                } else {
+                    "No se pudo obtener archivo de grabación."
+                }
                 return
             }
-            _statusLabel.value = if (uiLanguage.value == "en") "Transcribing..." else "Transcribiendo..."
-            viewModelScope.launch(Dispatchers.IO) {
+            _statusDetail.value = null
+            _sttStatus.value = SttStatus.TRANSCRIBING
+            viewModelScope.launch(ioDispatcher) {
                 val result = engine.transcribe(recordedFile, lang)
                 result.onSuccess { text ->
                     val cleaned = text.trim()
                     if (cleaned.isNotEmpty()) {
-                        saveTranscription(cleaned, engine.displayName, durationSecs, source = "app")
-                        speechManager.setLiveTranscript(cleaned)
-                        speechManager.setError(null)
+                        val canSave = synchronized(sessionLock) {
+                            if (mySessionId == activeSessionId && !sessionResultSaved) {
+                                sessionResultSaved = true
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        if (canSave) {
+                            saveTranscription(cleaned, engine.displayName, capturedDurationSecs, source = "app")
+                        }
+                        _liveTranscript.value = cleaned
+                        _matchError.value = null
                         _pendingRetry.value = null
-                        _statusLabel.value = "Inactivo"
+                        _sttStatus.value = SttStatus.IDLE
                     } else {
-                        // Do not save empty transcription to history
-                        speechManager.setError(GeminiApiException.EmptyResponse().localizedMessage(uiLanguage.value))
-                        _statusLabel.value = if (uiLanguage.value == "en") "No speech detected" else "Sin voz detectada"
+                        _matchError.value = GeminiApiException.EmptyResponse().localizedMessage(uiLanguage.value)
+                        _sttStatus.value = SttStatus.NO_SPEECH
                     }
                 }.onFailure { ex ->
-                    speechManager.setError(formatEngineError(ex))
-                    _statusLabel.value = "Error STT"
+                    _matchError.value = formatEngineError(ex)
+                    _sttStatus.value = SttStatus.ERROR
                     if (engine.id == "whisper_api" || engine.id == "gemini_cloud") {
                         _pendingRetry.value = PendingAudioRetry(
                             file = recordedFile,
-                            durationSecs = durationSecs,
+                            durationSecs = capturedDurationSecs,
                             language = lang,
                             engineId = engine.id
                         )
@@ -292,28 +377,87 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun isActiveSession(sessionId: Long): Boolean {
+        return synchronized(sessionLock) { sessionId == activeSessionId }
+    }
+
+    private fun handleStreamingFinalResult(sessionId: Long, engine: SttEngine, rawText: String) {
+        val cleaned = rawText.trim()
+        var durationToSave: Long? = null
+
+        synchronized(sessionLock) {
+            if (sessionId != activeSessionId) return
+            if (cleaned.isNotEmpty() && !sessionResultSaved) {
+                sessionResultSaved = true
+                durationToSave = stoppedSessionDurationSecs ?: if (activeSessionStartMs > 0L) {
+                    ((clock() - activeSessionStartMs) / 1000L).coerceAtLeast(1L)
+                } else {
+                    1L
+                }
+            }
+        }
+
+        _isListening.value = false
+        _statusDetail.value = null
+
+        if (cleaned.isNotEmpty()) {
+            _liveTranscript.value = cleaned
+            _matchError.value = null
+            _sttStatus.value = SttStatus.IDLE
+            durationToSave?.let { secs ->
+                saveTranscription(cleaned, engine.displayName, secs, source = "app")
+            }
+        } else {
+            _sttStatus.value = SttStatus.IDLE
+        }
+    }
+
+    private fun handleStreamingError(sessionId: Long, errorMsg: String) {
+        if (!isActiveSession(sessionId)) return
+        _isListening.value = false
+        _statusDetail.value = null
+        _sttStatus.value = SttStatus.ERROR
+        _matchError.value = errorMsg
+    }
+
+    private fun handleStreamingStatus(sessionId: Long, newStatus: SttStatus) {
+        if (!isActiveSession(sessionId)) return
+        _sttStatus.value = newStatus
+        when (newStatus) {
+            SttStatus.READY_TO_SPEAK, SttStatus.LISTENING -> _isListening.value = true
+            SttStatus.IDLE, SttStatus.NO_SPEECH, SttStatus.CANCELLED, SttStatus.ERROR -> {
+                _isListening.value = false
+                _statusDetail.value = null
+            }
+            SttStatus.PROCESSING, SttStatus.TRANSCRIBING, SttStatus.DOWNLOADING, SttStatus.DECODING -> {
+                _isListening.value = false
+            }
+        }
+    }
+
     fun retryPendingAudio() {
         val pending = _pendingRetry.value ?: return
         val engine = enginesMap[pending.engineId] ?: whisperApiEngine
         _pendingRetry.value = null
-        speechManager.setError(null)
-        _statusLabel.value = if (uiLanguage.value == "en") "Retrying..." else "Reintentando..."
-        viewModelScope.launch(Dispatchers.IO) {
+        _matchError.value = null
+        _statusDetail.value = null
+        _sttStatus.value = SttStatus.TRANSCRIBING
+        viewModelScope.launch(ioDispatcher) {
             val result = engine.transcribe(pending.file, pending.language)
             result.onSuccess { text ->
                 val cleaned = text.trim()
                 if (cleaned.isNotEmpty()) {
                     saveTranscription(cleaned, engine.displayName, pending.durationSecs, source = "app")
-                    speechManager.setLiveTranscript(cleaned)
-                    speechManager.setError(null)
-                    _statusLabel.value = "Inactivo"
+                    _liveTranscript.value = cleaned
+                    _matchError.value = null
+                    _sttStatus.value = SttStatus.IDLE
                 } else {
-                    speechManager.setError(GeminiApiException.EmptyResponse().localizedMessage(uiLanguage.value))
-                    _statusLabel.value = if (uiLanguage.value == "en") "No speech detected" else "Sin voz detectada"
+                    _matchError.value = GeminiApiException.EmptyResponse().localizedMessage(uiLanguage.value)
+                    _sttStatus.value = SttStatus.NO_SPEECH
                 }
             }.onFailure { ex ->
-                speechManager.setError(formatEngineError(ex))
-                _statusLabel.value = "Error STT"
+                _matchError.value = formatEngineError(ex)
+                _sttStatus.value = SttStatus.ERROR
                 _pendingRetry.value = pending
             }
         }
@@ -326,7 +470,10 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
     fun discardPendingAudio() {
         val pending = _pendingRetry.value
         _pendingRetry.value = null
-        speechManager.setError(null)
+        _matchError.value = null
+        if (_sttStatus.value == SttStatus.ERROR || _sttStatus.value == SttStatus.NO_SPEECH) {
+            _sttStatus.value = SttStatus.IDLE
+        }
         if (pending != null) {
             try {
                 if (pending.file.exists()) pending.file.delete()
@@ -350,10 +497,12 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
 
         fileTranscriptionJob?.cancel()
 
-        fileTranscriptionJob = viewModelScope.launch(Dispatchers.IO) {
+        fileTranscriptionJob = viewModelScope.launch(ioDispatcher) {
             _isFileTranscribing.value = true
             _progressBar.value = 0f
-            _statusLabel.value = if (uiLanguage.value == "en") "Decoding media..." else "Decodificando archivo..."
+            _matchError.value = null
+            _statusDetail.value = null
+            _sttStatus.value = SttStatus.DECODING
 
             val tempSourceFile = File(app.cacheDir, "recordings/imported_source_${System.currentTimeMillis()}_$filename")
             val targetWavFile = File(app.cacheDir, "recordings/decoded_${System.currentTimeMillis()}.wav")
@@ -373,7 +522,8 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
                     onProgress = { progress ->
                         _progressBar.value = progress * 0.5f
                         val pct = (progress * 100).toInt()
-                        _statusLabel.value = if (uiLanguage.value == "en") "Decoding media ($pct%)..." else "Decodificando ($pct%)..."
+                        _statusDetail.value = "$pct%"
+                        _sttStatus.value = SttStatus.DECODING
                     },
                     isCancelled = { !isActive }
                 )
@@ -384,11 +534,8 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
 
                 for ((idx, segment) in segments.withIndex()) {
                     ensureActive()
-                    _statusLabel.value = if (segments.size > 1) {
-                        if (uiLanguage.value == "en") "Transcribing part ${idx + 1}/${segments.size}..." else "Transcribiendo parte ${idx + 1}/${segments.size}..."
-                    } else {
-                        if (uiLanguage.value == "en") "Transcribing..." else "Transcribiendo..."
-                    }
+                    _statusDetail.value = if (segments.size > 1) "${idx + 1}/${segments.size}" else null
+                    _sttStatus.value = SttStatus.TRANSCRIBING
 
                     val segResult = engine.transcribe(segment, lang)
                     segResult.onSuccess { text ->
@@ -404,15 +551,24 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
                 val finalText = fullTranscription.toString().trim()
                 if (finalText.isNotBlank()) {
                     saveTranscription(finalText, engine.displayName, totalDurationSecs, source = "file")
-                    speechManager.setLiveTranscript(finalText)
-                    _statusLabel.value = if (uiLanguage.value == "en") "File transcribed" else "Archivo transcrito"
+                    _liveTranscript.value = finalText
+                    _statusDetail.value = null
+                    _sttStatus.value = SttStatus.IDLE
+                } else {
+                    _statusDetail.value = null
+                    _sttStatus.value = SttStatus.NO_SPEECH
                 }
-            } catch (ce: CancellationException) {
-                _statusLabel.value = if (uiLanguage.value == "en") "Cancelled" else "Cancelado"
+            } catch (_: CancellationException) {
+                _statusDetail.value = null
+                _sttStatus.value = SttStatus.CANCELLED
             } catch (ex: UnsupportedAudioFormatException) {
-                speechManager.setError("Formato no soportado: ${ex.detectedFormat}. ${ex.message}")
+                _statusDetail.value = null
+                _sttStatus.value = SttStatus.ERROR
+                _matchError.value = "Formato no soportado: ${ex.detectedFormat}. ${ex.message}"
             } catch (e: Exception) {
-                speechManager.setError(formatEngineError(e))
+                _statusDetail.value = null
+                _sttStatus.value = SttStatus.ERROR
+                _matchError.value = formatEngineError(e)
             } finally {
                 _progressBar.value = null
                 _isFileTranscribing.value = false
@@ -429,17 +585,19 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
         fileTranscriptionJob = null
         _isFileTranscribing.value = false
         _progressBar.value = null
-        _statusLabel.value = if (uiLanguage.value == "en") "Cancelled" else "Cancelado"
+        _statusDetail.value = null
+        _sttStatus.value = SttStatus.CANCELLED
     }
 
     private fun saveTranscription(text: String, engineStr: String, durationSecs: Long, source: String) {
-        if (text.isBlank() || text == "Listo para hablar..." || text == "Escuchando...") return
-        viewModelScope.launch(Dispatchers.IO) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return
+        viewModelScope.launch(ioDispatcher) {
             val item = TranscriptionItem(
-                text = text,
+                text = cleaned,
                 engine = engineStr,
                 durationSecs = durationSecs,
-                timestamp = System.currentTimeMillis(),
+                timestamp = clock(),
                 source = source,
                 language = currentLanguage.value
             )
@@ -449,18 +607,11 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
 
     fun isSpeechOnDevice(): Boolean = speechManager.isOnDevice
 
-    fun getCalculatedDurationSecs(): Long {
-        return if (recordStartTime > 0L) {
-            ((System.currentTimeMillis() - recordStartTime) / 1000).coerceAtLeast(1)
-        } else {
-            1L
-        }
-    }
-
     override fun onCleared() {
         super.onCleared()
         voskEngine.release()
         whisperLocalEngine.release()
+        androidSttEngine.release()
         speechManager.destroy()
         audioRecorder.cancel()
     }

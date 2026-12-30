@@ -103,8 +103,10 @@ class OnDeviceSpeechRecognizerHelper(
                 override fun onError(error: Int) {
                     isListening = false
                     val errorMsg = mapErrorCode(error)
-                    Log.e(TAG, "Speech error code $error: $errorMsg, fallback='$lastPartialText'")
-                    listener.onError(error, errorMsg, lastPartialText)
+                    val fallback = lastPartialText
+                    lastPartialText = ""
+                    Log.e(TAG, "Speech error code $error: $errorMsg, fallback='$fallback'")
+                    listener.onError(error, errorMsg, fallback)
                 }
 
                 override fun onResults(results: Bundle?) {

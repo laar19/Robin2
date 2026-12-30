@@ -91,7 +91,7 @@ fun RobinHeaderSection(
                                 .background(
                                     when {
                                         statusText.contains("Error", ignoreCase = true) -> MaterialTheme.colorScheme.error
-                                        statusText == "Inactivo" -> Color(0xFF94A3B8)
+                                        statusText == "Inactivo" || statusText == "Idle" -> Color(0xFF94A3B8)
                                         else -> Color(0xFF10B981)
                                     }
                                 )

@@ -1,118 +1,69 @@
 package com.robin.app.speech
 
 import android.content.Context
-import android.os.Build
-import android.speech.SpeechRecognizer
-import android.util.Log
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * SpeechManager wrapper that leverages OnDeviceSpeechRecognizerHelper:
- * - Detects hardware-accelerated On-Device SpeechRecognizer (API 31+).
- * - Distinguishes between 100% offline and network-assisted Google recognition.
- * - Emits final recognized results via SharedFlow immediately upon onResults callback.
- * - No fake delays or synthetic transcriptions.
+ * SpeechManager wrapper around OnDeviceSpeechRecognizerHelper.
+ * Emits session events via a zero-replay SharedFlow (no stale StateFlow replay across sessions)
+ * and keeps recognizer status strictly separated from recognized transcript text.
  */
-class SpeechManager(private val context: Context) : OnDeviceSpeechRecognizerHelper.Listener {
-    private val TAG = "SpeechManager"
+class SpeechManager(private val context: Context) :
+    OnDeviceSpeechRecognizerHelper.Listener,
+    SpeechRecognitionPort {
 
     private val speechHelper = OnDeviceSpeechRecognizerHelper(context, this)
 
-    private val _textState = MutableStateFlow("")
-    val textState: StateFlow<String> = _textState.asStateFlow()
+    private val _events = MutableSharedFlow<SpeechEvent>(
+        replay = 0,
+        extraBufferCapacity = 32
+    )
+    override val events: SharedFlow<SpeechEvent> = _events.asSharedFlow()
 
-    private val _isListening = MutableStateFlow(false)
-    val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
-
-    private val _errorState = MutableStateFlow<String?>(null)
-    val errorState: StateFlow<String?> = _errorState.asStateFlow()
-
-    // SharedFlow that emits the final recognized text string
-    private val _finalResultFlow = MutableSharedFlow<String>(extraBufferCapacity = 5)
-    val finalResultFlow: SharedFlow<String> = _finalResultFlow.asSharedFlow()
-
-    val isOnDevice: Boolean
+    override val isOnDevice: Boolean
         get() = OnDeviceSpeechRecognizerHelper.isOnDeviceAvailable(context)
 
-    /**
-     * Engine display label depending on actual hardware support.
-     */
-    fun getEngineDisplayName(lang: String): String {
-        return if (isOnDevice) {
-            if (lang == "en") "Android STT (Offline On-Device)" else "Android STT (Offline En Dispositivo)"
-        } else {
-            if (lang == "en") "Android STT (may use Google network)" else "Android STT (puede usar red de Google)"
-        }
-    }
-
     override fun onReadyForSpeech() {
-        _textState.value = "Listo para hablar..."
-        _isListening.value = true
-        _errorState.value = null
+        _events.tryEmit(SpeechEvent.StatusChanged(SttStatus.READY_TO_SPEAK))
     }
 
     override fun onBeginningOfSpeech() {
-        _textState.value = "Escuchando..."
+        _events.tryEmit(SpeechEvent.StatusChanged(SttStatus.LISTENING))
     }
 
     override fun onPartialResult(fullText: String, diffText: String) {
         if (fullText.isNotBlank()) {
-            _textState.value = fullText
+            _events.tryEmit(SpeechEvent.PartialResult(fullText))
         }
     }
 
     override fun onFinalResult(finalText: String) {
-        _isListening.value = false
-        if (finalText.isNotBlank()) {
-            _textState.value = finalText
-            _finalResultFlow.tryEmit(finalText)
-        }
+        _events.tryEmit(SpeechEvent.FinalResult(finalText))
     }
 
     override fun onError(errorCode: Int, errorMsg: String, fallbackText: String) {
-        _isListening.value = false
-        _errorState.value = errorMsg
-        if (fallbackText.isNotBlank()) {
-            _textState.value = fallbackText
-            _finalResultFlow.tryEmit(fallbackText)
-        }
+        _events.tryEmit(SpeechEvent.Error(errorCode, errorMsg, fallbackText))
     }
 
     override fun onEndOfSpeech() {
-        _isListening.value = false
+        _events.tryEmit(SpeechEvent.StatusChanged(SttStatus.PROCESSING))
     }
 
-    fun setError(message: String?) {
-        _errorState.value = message
-    }
-
-    fun setLiveTranscript(text: String) {
-        _textState.value = text
-    }
-
-    fun startListening(languageCode: String = "es") {
-        _errorState.value = null
-        _textState.value = ""
+    override fun startListening(languageCode: String) {
         speechHelper.startListening(languageCode)
     }
 
-    fun stopListening() {
+    override fun stopListening() {
         speechHelper.stopListening()
-        _isListening.value = false
     }
 
-    fun cancel() {
+    override fun cancel() {
         speechHelper.cancel()
-        _isListening.value = false
     }
 
-    fun destroy() {
+    override fun destroy() {
         speechHelper.destroy()
-        _isListening.value = false
     }
 }

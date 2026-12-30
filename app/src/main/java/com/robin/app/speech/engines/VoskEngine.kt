@@ -3,12 +3,15 @@ package com.robin.app.speech.engines
 import android.content.Context
 import android.util.Log
 import com.robin.app.speech.ModelDownloadManager
+import com.robin.app.speech.SttStatus
 import com.squareup.moshi.Json
 import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -30,33 +33,94 @@ data class VoskPartialResult(
 )
 
 /**
+ * Abstraction over Vosk's native Recognizer so streaming buffer queueing, closing safety,
+ * and PCM replay can be verified in unit tests without native .so libs.
+ */
+interface VoskSession {
+    val isClosed: Boolean
+    fun acceptWaveForm(data: ShortArray, length: Int): Boolean
+    fun acceptWaveFormBytes(data: ByteArray, length: Int): Boolean
+    fun getResultJson(): String
+    fun getPartialResultJson(): String
+    fun getFinalResultJson(): String
+    fun close()
+}
+
+private class RealVoskSession(private val recognizer: Recognizer) : VoskSession {
+    @Volatile
+    override var isClosed: Boolean = false
+        private set
+
+    override fun acceptWaveForm(data: ShortArray, length: Int): Boolean {
+        if (isClosed) return false
+        return recognizer.acceptWaveForm(data, length)
+    }
+
+    override fun acceptWaveFormBytes(data: ByteArray, length: Int): Boolean {
+        if (isClosed) return false
+        return recognizer.acceptWaveForm(data, length)
+    }
+
+    override fun getResultJson(): String = if (isClosed) "" else recognizer.result.orEmpty()
+
+    override fun getPartialResultJson(): String = if (isClosed) "" else recognizer.partialResult.orEmpty()
+
+    override fun getFinalResultJson(): String = if (isClosed) "" else recognizer.finalResult.orEmpty()
+
+    override fun close() {
+        if (!isClosed) {
+            isClosed = true
+            try {
+                recognizer.close()
+            } catch (_: Exception) {}
+        }
+    }
+}
+
+/**
  * VoskEngine:
  * Full offline on-device Speech-to-Text engine powered by Vosk (Kaldi-based neural acoustic models).
  * - Loads model once on Dispatchers.IO, cached until engine switch or ViewModel release.
- * - Live streaming speech recognition fed from AudioRecorder PCM buffers.
+ * - Queues PCM buffers while the model/Recognizer loads so early speech is never dropped.
+ * - Thread-safe locking prevents onPcmBuffer from accessing a closed Recognizer.
  * - Single-file transcription via transcribe(file, lang) and transcribeFile(wav, lang).
  * - Moshi JSON parsing.
  */
-class VoskEngine(
-    private val context: Context
+class VoskEngine @JvmOverloads constructor(
+    private val context: Context,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val sessionFactory: (suspend (lang: String) -> VoskSession)? = null
 ) : SttEngine {
 
     companion object {
         private const val TAG = "VoskEngine"
         private const val SAMPLE_RATE = 16000.0f
+        private const val MAX_PENDING_PCM_SAMPLES = 16000 * 30 // up to 30s buffered while model loads
     }
 
     override val id: String = "vosk"
     override val displayName: String = "Vosk (Offline)"
 
     override fun supportsStreaming(): Boolean = true
+    override fun requiresAudioRecorder(): Boolean = true
 
     private var loadedModel: Model? = null
     private var loadedModelPath: String? = null
 
-    private var activeRecognizer: Recognizer? = null
+    private val engineScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val streamingLock = Any()
+
+    private var streamingSessionId: Long = 0L
+    private var isStreamingSessionActive: Boolean = false
+    private var isStoppingRequested: Boolean = false
+    private var activeSession: VoskSession? = null
+    private val pendingPcmBuffers = ArrayDeque<ShortArray>()
+    private var pendingSampleCount: Int = 0
+
     private var streamingPartialCallback: ((String) -> Unit)? = null
     private var streamingFinalCallback: ((String) -> Unit)? = null
+    private var streamingStatusCallback: ((SttStatus) -> Unit)? = null
+    private var streamingErrorCallback: ((String) -> Unit)? = null
     private val accumulatedText = StringBuilder()
 
     private val moshi: Moshi = Moshi.Builder()
@@ -100,12 +164,10 @@ class VoskEngine(
             } catch (_: Exception) {}
         }
 
-        // Direct check: does baseDir contain acoustic model folders?
         if (File(baseDir, "am").exists() || File(baseDir, "conf").exists()) {
             return baseDir
         }
 
-        // Search subdirectories
         baseDir.listFiles()?.forEach { sub ->
             if (sub.isDirectory && (File(sub, "am").exists() || File(sub, "conf").exists())) {
                 return sub
@@ -118,7 +180,7 @@ class VoskEngine(
     private val modelMutex = Mutex()
 
     suspend fun ensureModelLoaded(lang: String): Model = modelMutex.withLock {
-        withContext(Dispatchers.IO) {
+        withContext(ioDispatcher) {
             val modelId = resolveModelId(lang)
             val dir = resolveVoskModelDir(context, modelId)
                 ?: throw IllegalStateException("Modelo Vosk '$modelId' no está instalado. Ve a Ajustes para descargarlo.")
@@ -128,7 +190,6 @@ class VoskEngine(
                 return@withContext loadedModel!!
             }
 
-            // Release old model if different
             try {
                 loadedModel?.close()
             } catch (e: Exception) {
@@ -148,81 +209,213 @@ class VoskEngine(
 
     suspend fun ensureModelLoaded(context: Context, lang: String): Model = ensureModelLoaded(lang)
 
+    private suspend fun createSession(lang: String): VoskSession {
+        sessionFactory?.let { return it(lang) }
+        val model = ensureModelLoaded(lang)
+        return RealVoskSession(Recognizer(model, SAMPLE_RATE))
+    }
+
     override fun startStreaming(
         context: Context,
         lang: String,
         onPartialResult: (String) -> Unit,
         onFinalResult: (String) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        onStatusChanged: (SttStatus) -> Unit
     ) {
-        streamingPartialCallback = onPartialResult
-        streamingFinalCallback = onFinalResult
-        accumulatedText.clear()
+        val mySessionId: Long
+        synchronized(streamingLock) {
+            closeActiveSessionLocked()
+            streamingSessionId++
+            mySessionId = streamingSessionId
+            isStreamingSessionActive = true
+            isStoppingRequested = false
+            pendingPcmBuffers.clear()
+            pendingSampleCount = 0
+            accumulatedText.clear()
+            streamingPartialCallback = onPartialResult
+            streamingFinalCallback = onFinalResult
+            streamingErrorCallback = onError
+            streamingStatusCallback = onStatusChanged
+        }
 
-        CoroutineScope(Dispatchers.IO).launch {
+        onStatusChanged(SttStatus.LISTENING)
+
+        engineScope.launch {
             try {
-                val model = ensureModelLoaded(lang)
-                activeRecognizer = Recognizer(model, SAMPLE_RATE)
-                Log.d(TAG, "Streaming Recognizer inicializado para $lang")
+                val newSession = createSession(lang)
+                var partialToEmit: String? = null
+                var finalToEmit: String? = null
+                var emitIdle = false
+
+                synchronized(streamingLock) {
+                    if (mySessionId != streamingSessionId || !isStreamingSessionActive) {
+                        newSession.close()
+                        return@launch
+                    }
+
+                    // Drain any PCM chunks captured while the model was loading
+                    while (pendingPcmBuffers.isNotEmpty()) {
+                        val queued = pendingPcmBuffers.removeFirst()
+                        pendingSampleCount = (pendingSampleCount - queued.size).coerceAtLeast(0)
+                        partialToEmit = processChunkLocked(newSession, queued, queued.size) ?: partialToEmit
+                    }
+
+                    if (isStoppingRequested) {
+                        val resultText = extractFinalAndCloseLocked(newSession)
+                        isStreamingSessionActive = false
+                        isStoppingRequested = false
+                        activeSession = null
+                        if (resultText.isNotEmpty()) {
+                            finalToEmit = resultText
+                        } else {
+                            emitIdle = true
+                        }
+                    } else {
+                        activeSession = newSession
+                    }
+                }
+
+                partialToEmit?.let { streamingPartialCallback?.invoke(it) }
+                if (finalToEmit != null) {
+                    streamingFinalCallback?.invoke(finalToEmit!!)
+                } else if (emitIdle) {
+                    streamingStatusCallback?.invoke(SttStatus.IDLE)
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Fallo al inicializar streaming de Vosk", e)
-                withContext(Dispatchers.Main) {
-                    onError(e.localizedMessage ?: "Error al inicializar motor Vosk")
+                val shouldNotify = synchronized(streamingLock) {
+                    if (mySessionId == streamingSessionId && isStreamingSessionActive) {
+                        isStreamingSessionActive = false
+                        isStoppingRequested = false
+                        pendingPcmBuffers.clear()
+                        pendingSampleCount = 0
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldNotify) {
+                    streamingErrorCallback?.invoke(e.localizedMessage ?: "Error al inicializar motor Vosk")
                 }
             }
         }
     }
 
     override fun onPcmBuffer(buffer: ShortArray, readSize: Int) {
-        val rec = activeRecognizer ?: return
-        try {
-            if (rec.acceptWaveForm(buffer, readSize)) {
-                val json = rec.result
-                val text = parseVoskText(json)
-                if (text.isNotBlank()) {
-                    if (accumulatedText.isNotEmpty()) accumulatedText.append(" ")
-                    accumulatedText.append(text)
-                    val total = accumulatedText.toString()
-                    streamingPartialCallback?.invoke(total)
+        if (readSize <= 0 || readSize > buffer.size) return
+
+        var partialToEmit: String? = null
+        synchronized(streamingLock) {
+            if (!isStreamingSessionActive || isStoppingRequested) return
+
+            val session = activeSession
+            if (session == null) {
+                // Model/Recognizer is still initializing: copy chunk so caller buffer reuse won't overwrite it
+                val copy = buffer.copyOf(readSize)
+                while (pendingSampleCount + copy.size > MAX_PENDING_PCM_SAMPLES && pendingPcmBuffers.isNotEmpty()) {
+                    val dropped = pendingPcmBuffers.removeFirst()
+                    pendingSampleCount = (pendingSampleCount - dropped.size).coerceAtLeast(0)
                 }
-            } else {
-                val json = rec.partialResult
-                val partial = parseVoskPartial(json)
-                if (partial.isNotBlank()) {
-                    val currentTotal = if (accumulatedText.isNotEmpty()) {
-                        "${accumulatedText} $partial"
-                    } else {
-                        partial
-                    }
-                    streamingPartialCallback?.invoke(currentTotal)
-                }
+                pendingPcmBuffers.addLast(copy)
+                pendingSampleCount += copy.size
+                return
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error procesando buffer PCM en Vosk", e)
+
+            if (session.isClosed) return
+
+            try {
+                partialToEmit = processChunkLocked(session, buffer, readSize)
+            } catch (e: Exception) {
+                Log.e(TAG, "Error procesando buffer PCM en Vosk", e)
+            }
+        }
+
+        partialToEmit?.let { streamingPartialCallback?.invoke(it) }
+    }
+
+    private fun processChunkLocked(session: VoskSession, buffer: ShortArray, readSize: Int): String? {
+        if (session.isClosed) return null
+        return if (session.acceptWaveForm(buffer, readSize)) {
+            val text = parseVoskText(session.getResultJson())
+            if (text.isNotBlank()) {
+                if (accumulatedText.isNotEmpty()) accumulatedText.append(" ")
+                accumulatedText.append(text)
+                accumulatedText.toString()
+            } else {
+                null
+            }
+        } else {
+            val partial = parseVoskPartial(session.getPartialResultJson())
+            if (partial.isNotBlank()) {
+                if (accumulatedText.isNotEmpty()) "$accumulatedText $partial" else partial
+            } else {
+                null
+            }
         }
     }
 
     override fun stopStreaming() {
-        val rec = activeRecognizer
-        if (rec != null) {
+        var finalToEmit: String? = null
+        var emitIdle = false
+
+        synchronized(streamingLock) {
+            if (!isStreamingSessionActive) return
+            isStoppingRequested = true
+
+            val session = activeSession ?: run {
+                // Recognizer still loading: init coroutine will drain queued PCM, emit final result, and close
+                return
+            }
+
             try {
-                val json = rec.finalResult
-                val finalText = parseVoskText(json)
-                if (finalText.isNotBlank()) {
-                    if (accumulatedText.isNotEmpty()) accumulatedText.append(" ")
-                    accumulatedText.append(finalText)
+                val total = extractFinalAndCloseLocked(session)
+                if (total.isNotEmpty()) {
+                    finalToEmit = total
+                } else {
+                    emitIdle = true
                 }
-                val total = accumulatedText.toString().trim()
-                streamingFinalCallback?.invoke(total)
             } catch (e: Exception) {
                 Log.e(TAG, "Error obteniendo resultado final de Vosk", e)
+                emitIdle = true
             } finally {
-                try {
-                    rec.close()
-                } catch (_: Exception) {}
-                activeRecognizer = null
+                session.close()
+                activeSession = null
+                isStreamingSessionActive = false
+                isStoppingRequested = false
+                pendingPcmBuffers.clear()
+                pendingSampleCount = 0
             }
         }
+
+        if (finalToEmit != null) {
+            streamingFinalCallback?.invoke(finalToEmit!!)
+        } else if (emitIdle) {
+            streamingStatusCallback?.invoke(SttStatus.IDLE)
+        }
+    }
+
+    private fun extractFinalAndCloseLocked(session: VoskSession): String {
+        if (!session.isClosed) {
+            val finalText = parseVoskText(session.getFinalResultJson())
+            if (finalText.isNotBlank()) {
+                if (accumulatedText.isNotEmpty()) accumulatedText.append(" ")
+                accumulatedText.append(finalText)
+            }
+            session.close()
+        }
+        return accumulatedText.toString().trim()
+    }
+
+    private fun closeActiveSessionLocked() {
+        isStreamingSessionActive = false
+        isStoppingRequested = false
+        pendingPcmBuffers.clear()
+        pendingSampleCount = 0
+        try {
+            activeSession?.close()
+        } catch (_: Exception) {}
+        activeSession = null
     }
 
     /**
@@ -232,14 +425,14 @@ class VoskEngine(
         return transcribe(wav, lang)
     }
 
-    override suspend fun transcribe(file: File, lang: String): Result<String> = withContext(Dispatchers.IO) {
+    override suspend fun transcribe(file: File, lang: String): Result<String> = withContext(ioDispatcher) {
         if (!file.exists() || file.length() <= 44L) {
             return@withContext Result.failure(IllegalArgumentException("Archivo de audio vacío o inexistente"))
         }
 
+        var session: VoskSession? = null
         try {
-            val model = ensureModelLoaded(lang)
-            val recognizer = Recognizer(model, SAMPLE_RATE)
+            session = createSession(lang)
             val fullResult = StringBuilder()
 
             FileInputStream(file).use { fis ->
@@ -248,24 +441,27 @@ class VoskEngine(
                 val byteBuffer = ByteArray(4096)
                 var readBytes: Int
                 while (fis.read(byteBuffer).also { readBytes = it } != -1) {
-                    if (recognizer.acceptWaveForm(byteBuffer, readBytes)) {
-                        val text = parseVoskText(recognizer.result)
+                    if (session.acceptWaveFormBytes(byteBuffer, readBytes)) {
+                        val text = parseVoskText(session.getResultJson())
                         if (text.isNotBlank()) {
                             if (fullResult.isNotEmpty()) fullResult.append(" ")
                             fullResult.append(text)
                         }
                     }
                 }
-                val finalText = parseVoskText(recognizer.finalResult)
+                val finalText = parseVoskText(session.getFinalResultJson())
                 if (finalText.isNotBlank()) {
                     if (fullResult.isNotEmpty()) fullResult.append(" ")
                     fullResult.append(finalText)
                 }
             }
 
-            recognizer.close()
+            session.close()
             Result.success(fullResult.toString().trim())
         } catch (e: Exception) {
+            try {
+                session?.close()
+            } catch (_: Exception) {}
             Log.e(TAG, "Error transcribiendo archivo con Vosk", e)
             Result.failure(e)
         }
@@ -298,10 +494,14 @@ class VoskEngine(
     }
 
     override fun release() {
-        try {
-            activeRecognizer?.close()
-        } catch (_: Exception) {}
-        activeRecognizer = null
+        synchronized(streamingLock) {
+            streamingSessionId++
+            closeActiveSessionLocked()
+            streamingPartialCallback = null
+            streamingFinalCallback = null
+            streamingStatusCallback = null
+            streamingErrorCallback = null
+        }
 
         try {
             loadedModel?.close()

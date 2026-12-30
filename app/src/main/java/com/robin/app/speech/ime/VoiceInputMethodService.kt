@@ -42,6 +42,13 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
         internal const val SENSITIVE_PREVIEW_MASK = "Campo sensible (oculto)"
         internal const val FIELD_CHANGED_WARNING = "Cambiaste de campo: texto no insertado"
 
+        internal fun fieldChangedWarning(uiLanguage: String): String =
+            if (uiLanguage == "en") {
+                "Field changed: text not inserted"
+            } else {
+                FIELD_CHANGED_WARNING
+            }
+
         fun isSensitiveEditorInfo(editorInfo: EditorInfo?): Boolean {
             if (editorInfo == null) return false
             val inputType = editorInfo.inputType
@@ -75,8 +82,12 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
     private var hasActiveSession: Boolean = false
     private var sessionFieldChanged: Boolean = false
     private var hasActiveComposingText: Boolean = false
+    private var lastPartialText: String = ""
+    private var restartedWithPartial: String? = null
     private var sessionInputConnection: InputConnection? = null
     private var sessionEditorInfo: EditorInfo? = null
+    @Volatile
+    private var cachedUiLanguage: String = "es"
 
     // UI elements
     private lateinit var statusText: TextView
@@ -97,6 +108,23 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
 
     internal fun getStatusTextForTest(): String =
         if (::statusText.isInitialized) statusText.text.toString() else ""
+
+    internal fun setUiLanguageForTest(lang: String) {
+        cachedUiLanguage = lang
+    }
+
+    private fun refreshUiLanguageAsync() {
+        serviceScope.launch {
+            try {
+                val settingsRepo = settingsRepoOverride
+                    ?: (application as? RobinApplication)?.container?.settingsRepository
+                    ?: return@launch
+                cachedUiLanguage = settingsRepo.userSettingsFlow.first().uiLanguage
+            } catch (_: Exception) {
+                // Keep cached language on read error
+            }
+        }
+    }
 
     private fun activeEditorInfo(): EditorInfo? =
         editorInfoOverride?.invoke() ?: currentInputEditorInfo
@@ -119,6 +147,8 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
         hasActiveSession = false
         sessionFieldChanged = false
         hasActiveComposingText = false
+        lastPartialText = ""
+        restartedWithPartial = null
         sessionInputConnection = null
         sessionEditorInfo = null
         isSensitiveSession = false
@@ -132,9 +162,32 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
         }
     }
 
+    private fun commitTextReconcilingRestart(ic: InputConnection?, trimmed: String) {
+        if (ic == null) return
+        val restartedPartial = restartedWithPartial
+        restartedWithPartial = null
+        if (!hasActiveComposingText && !restartedPartial.isNullOrEmpty()) {
+            val beforeCursor = ic.getTextBeforeCursor(restartedPartial.length + 16, 0)?.toString().orEmpty()
+            if (beforeCursor.endsWith(restartedPartial)) {
+                if (trimmed.startsWith(restartedPartial)) {
+                    val suffix = trimmed.substring(restartedPartial.length)
+                    ic.commitText("$suffix ", 1)
+                } else {
+                    ic.deleteSurroundingText(restartedPartial.length, 0)
+                    ic.commitText("$trimmed ", 1)
+                }
+                hasActiveComposingText = false
+                return
+            }
+        }
+        ic.commitText("$trimmed ", 1)
+        hasActiveComposingText = false
+    }
+
     override fun onCreate() {
         super.onCreate()
         speechHelper = OnDeviceSpeechRecognizerHelper(this, this)
+        refreshUiLanguageAsync()
     }
 
     override fun onCreateInputView(): View {
@@ -365,7 +418,10 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
             hasActiveSession = true
             sessionFieldChanged = false
             hasActiveComposingText = false
+            lastPartialText = ""
+            restartedWithPartial = null
             isSensitiveSession = isSensitiveEditorInfo(activeInfo)
+            refreshUiLanguageAsync()
             speechStartTime = System.currentTimeMillis()
             updateUiListening(true)
             if (::statusText.isInitialized) {
@@ -380,7 +436,21 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
-        if (hasActiveSession && !restarting) {
+        if (!hasActiveSession) return
+        if (restarting) {
+            val sameField = isSameField(sessionEditorInfo, attribute)
+            val becameSensitive = !isSensitiveSession && isSensitiveEditorInfo(attribute)
+            if (sameField && !becameSensitive) {
+                sessionEditorInfo = attribute
+                sessionInputConnection = activeInputConnection()
+                if (hasActiveComposingText) {
+                    restartedWithPartial = lastPartialText
+                    hasActiveComposingText = false
+                }
+            } else {
+                sessionFieldChanged = true
+            }
+        } else {
             sessionFieldChanged = true
         }
     }
@@ -440,7 +510,16 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
         }
         val ic = activeInputConnection()
         if (ic != null) {
+            val restartedPartial = restartedWithPartial
+            if (!hasActiveComposingText && !restartedPartial.isNullOrEmpty()) {
+                val beforeCursor = ic.getTextBeforeCursor(restartedPartial.length + 16, 0)?.toString().orEmpty()
+                if (beforeCursor.endsWith(restartedPartial)) {
+                    ic.deleteSurroundingText(restartedPartial.length, 0)
+                }
+                restartedWithPartial = null
+            }
             ic.setComposingText(fullText, 1)
+            lastPartialText = fullText
             hasActiveComposingText = true
         }
     }
@@ -458,12 +537,11 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
             }
             if (fieldChanged) {
                 if (::statusText.isInitialized) {
-                    statusText.text = FIELD_CHANGED_WARNING
+                    statusText.text = fieldChangedWarning(cachedUiLanguage)
                     statusText.setTextColor(Color.parseColor("#F59E0B"))
                 }
             } else {
-                ic?.commitText("$trimmed ", 1)
-                hasActiveComposingText = false
+                commitTextReconcilingRestart(ic, trimmed)
             }
 
             val durationSecs = ((System.currentTimeMillis() - speechStartTime) / 1000).coerceAtLeast(1)
@@ -485,7 +563,7 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
 
         if (::statusText.isInitialized) {
             statusText.text = if (trimmed.isNotEmpty() && fieldChanged) {
-                FIELD_CHANGED_WARNING
+                fieldChangedWarning(cachedUiLanguage)
             } else {
                 errorMsg
             }
@@ -499,8 +577,7 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
                 previewText.text = if (sensitive) SENSITIVE_PREVIEW_MASK else trimmed
             }
             if (!fieldChanged) {
-                ic?.commitText("$trimmed ", 1)
-                hasActiveComposingText = false
+                commitTextReconcilingRestart(ic, trimmed)
             }
             val durationSecs = ((System.currentTimeMillis() - speechStartTime) / 1000).coerceAtLeast(1)
             saveTranscriptionToRoom(trimmed, durationSecs, sensitive)

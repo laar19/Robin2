@@ -7,6 +7,7 @@ import android.content.Context
 import android.os.Build
 import android.text.InputType
 import android.view.inputmethod.EditorInfo
+import androidx.lifecycle.ViewModelStore
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.NetworkType
@@ -38,6 +39,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -45,15 +47,21 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowToast
+import java.util.concurrent.TimeUnit
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class PrivacyAndDownloadsTest {
 
+    @get:Rule
+    val testTimeout = MainThreadTimeoutRule(60, TimeUnit.SECONDS)
+
     private lateinit var app: RobinApplication
     private lateinit var db: AppDatabase
     private lateinit var transcriptionRepo: TranscriptionRepository
+    private lateinit var testDataStore: TestSettingsDataStore
+    private lateinit var previousContainer: AppContainer
     private lateinit var settingsRepo: SettingsRepository
 
     @Before
@@ -63,7 +71,11 @@ class PrivacyAndDownloadsTest {
             .allowMainThreadQueries()
             .build()
         transcriptionRepo = TranscriptionRepository(db.transcriptionDao())
-        settingsRepo = app.container.settingsRepository
+        testDataStore = TestSettingsDataStore()
+        settingsRepo = testDataStore.repository
+        previousContainer = app.replaceContainerForTest(
+            AppContainer(app, settingsRepositoryOverride = settingsRepo)
+        )
         runBlocking {
             settingsRepo.setSaveImeFloatingHistory(true)
             settingsRepo.setDownloadWifiOnly(false)
@@ -77,7 +89,10 @@ class PrivacyAndDownloadsTest {
     fun tearDown() {
         VoiceAccessibilityService.passwordCheckOverride = null
         ModelDownloadManager.workEnqueuerOverride = null
+        shadowOf(android.os.Looper.getMainLooper()).idle()
         db.close()
+        app.replaceContainerForTest(previousContainer)
+        testDataStore.close()
     }
 
     private suspend fun awaitItems(expectedCount: Int, timeoutMs: Long = 3000L): Int {
@@ -244,52 +259,60 @@ class PrivacyAndDownloadsTest {
             captured.add(modelId to request)
         }
 
+        val vmStore = ViewModelStore()
         val sttVm = SttViewModel(app, observeCatalogUpdates = false)
         val ttsVm = TtsViewModel(app)
         val settingsVm = SettingsViewModel(app)
+        vmStore.put("stt", sttVm)
+        vmStore.put("tts", ttsVm)
+        vmStore.put("settings", settingsVm)
 
-        suspend fun awaitCaptured(expected: Int) {
-            val start = System.currentTimeMillis()
-            while (captured.size < expected && System.currentTimeMillis() - start < 3000L) {
-                shadowOf(android.os.Looper.getMainLooper()).idle()
-                kotlinx.coroutines.delay(30)
+        try {
+            suspend fun awaitCaptured(expected: Int) {
+                val start = System.currentTimeMillis()
+                while (captured.size < expected && System.currentTimeMillis() - start < 3000L) {
+                    shadowOf(android.os.Looper.getMainLooper()).idle()
+                    kotlinx.coroutines.delay(30)
+                }
             }
-        }
 
-        // Case 1: wifiOnly = true -> UNMETERED for all three entry points
-        settingsRepo.setDownloadWifiOnly(true)
-        captured.clear()
+            // Case 1: wifiOnly = true -> UNMETERED for all three entry points
+            settingsRepo.setDownloadWifiOnly(true)
+            captured.clear()
 
-        sttVm.downloadModel("vosk_es")
-        ttsVm.downloadPiperModel("piper_es")
-        settingsVm.downloadModel("whisper_tiny")
-        awaitCaptured(3)
+            sttVm.downloadModel("vosk_es")
+            ttsVm.downloadPiperModel("piper_es")
+            settingsVm.downloadModel("whisper_tiny")
+            awaitCaptured(3)
 
-        assertEquals(3, captured.size)
-        captured.forEach { (modelId, req) ->
-            assertEquals(
-                "Expected UNMETERED constraint for $modelId when downloadWifiOnly=true",
-                NetworkType.UNMETERED,
-                req.workSpec.constraints.requiredNetworkType
-            )
-        }
+            assertEquals(3, captured.size)
+            captured.forEach { (modelId, req) ->
+                assertEquals(
+                    "Expected UNMETERED constraint for $modelId when downloadWifiOnly=true",
+                    NetworkType.UNMETERED,
+                    req.workSpec.constraints.requiredNetworkType
+                )
+            }
 
-        // Case 2: wifiOnly = false -> CONNECTED for all three entry points
-        settingsRepo.setDownloadWifiOnly(false)
-        captured.clear()
+            // Case 2: wifiOnly = false -> CONNECTED for all three entry points
+            settingsRepo.setDownloadWifiOnly(false)
+            captured.clear()
 
-        sttVm.downloadModel("vosk_es")
-        ttsVm.downloadPiperModel("piper_es")
-        settingsVm.downloadModel("whisper_tiny")
-        awaitCaptured(3)
+            sttVm.downloadModel("vosk_es")
+            ttsVm.downloadPiperModel("piper_es")
+            settingsVm.downloadModel("whisper_tiny")
+            awaitCaptured(3)
 
-        assertEquals(3, captured.size)
-        captured.forEach { (modelId, req) ->
-            assertEquals(
-                "Expected CONNECTED constraint for $modelId when downloadWifiOnly=false",
-                NetworkType.CONNECTED,
-                req.workSpec.constraints.requiredNetworkType
-            )
+            assertEquals(3, captured.size)
+            captured.forEach { (modelId, req) ->
+                assertEquals(
+                    "Expected CONNECTED constraint for $modelId when downloadWifiOnly=false",
+                    NetworkType.CONNECTED,
+                    req.workSpec.constraints.requiredNetworkType
+                )
+            }
+        } finally {
+            vmStore.clear()
         }
     }
 
@@ -300,7 +323,7 @@ class PrivacyAndDownloadsTest {
             capturedRequest = request
         }
 
-        val failingRepo = object : SettingsRepository(app) {
+        val failingRepo = object : SettingsRepository(testDataStore.dataStore) {
             override val userSettingsFlow = kotlinx.coroutines.flow.flow<com.robin.app.data.RobinUserSettings> {
                 throw IllegalStateException("Simulated DataStore read failure")
             }

@@ -35,6 +35,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -43,13 +44,18 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowNetwork
 import org.robolectric.shadows.ShadowNetworkCapabilities
 import java.io.File
+import java.util.concurrent.TimeUnit
 import javax.crypto.KeyGenerator
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class WhisperEngineSettingsTest {
 
+    @get:Rule
+    val testTimeout = MainThreadTimeoutRule(60, TimeUnit.SECONDS)
+
     private lateinit var app: RobinApplication
+    private lateinit var testDataStore: TestSettingsDataStore
     private lateinit var container: AppContainer
     private lateinit var server1: MockWebServer
     private lateinit var server2: MockWebServer
@@ -60,7 +66,12 @@ class WhisperEngineSettingsTest {
         app = ApplicationProvider.getApplicationContext<Application>() as RobinApplication
         val keyGen = KeyGenerator.getInstance("AES").apply { init(256) }
         val secretKey = keyGen.generateKey()
-        container = AppContainer(app, secureStorageOverride = SecureStorage(app) { secretKey })
+        testDataStore = TestSettingsDataStore()
+        container = AppContainer(
+            app,
+            secureStorageOverride = SecureStorage(app) { secretKey },
+            settingsRepositoryOverride = testDataStore.repository
+        )
 
         server1 = MockWebServer().apply { start() }
         server2 = MockWebServer().apply { start() }
@@ -77,6 +88,8 @@ class WhisperEngineSettingsTest {
         server2.shutdown()
         if (tempWav.exists()) tempWav.delete()
         RecordingsCleanup.recordingsDir(app.cacheDir).deleteRecursively()
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        testDataStore.close()
     }
 
     private fun setNetworkOnline(online: Boolean) {
@@ -227,47 +240,49 @@ class WhisperEngineSettingsTest {
             observeCatalogUpdates = false,
             containerOverride = container
         )
-        vm.setChosenEngine("whisper_api")
-        waitUntil { vm.chosenEngine.value == "whisper_api" }
+        try {
+            vm.setChosenEngine("whisper_api")
+            waitUntil { vm.chosenEngine.value == "whisper_api" }
 
-        // 1. Failing attempt -> preserves pending WAV for retry
-        val pendingWav = File(recDir, "pending_retry.wav").apply { writeBytes(ByteArray(128)) }
-        nextWav = pendingWav
-        server1.enqueue(MockResponse().setResponseCode(500).setBody("internal error"))
+            // 1. Failing attempt -> preserves pending WAV for retry
+            val pendingWav = File(recDir, "pending_retry.wav").apply { writeBytes(ByteArray(128)) }
+            nextWav = pendingWav
+            server1.enqueue(MockResponse().setResponseCode(500).setBody("internal error"))
 
-        vm.startRecording()
-        vm.stopRecording()
-        waitUntil { vm.pendingRetry.value != null }
+            vm.startRecording()
+            vm.stopRecording()
+            waitUntil { vm.pendingRetry.value != null }
 
-        assertNotNull("Pending retry must be set on failure", vm.pendingRetry.value)
-        assertTrue("Pending retry WAV must NOT be deleted on failure", pendingWav.exists())
-        assertTrue("Outside file must NOT be touched", outsideFile.exists())
+            assertNotNull("Pending retry must be set on failure", vm.pendingRetry.value)
+            assertTrue("Pending retry WAV must NOT be deleted on failure", pendingWav.exists())
+            assertTrue("Outside file must NOT be touched", outsideFile.exists())
 
-        // 2. Retry succeeds -> deletes pending WAV and updates lastResultEngineName
-        server1.enqueue(MockResponse().setResponseCode(200).setBody("""{"text": "Recovered successfully"}"""))
-        vm.retryPendingAudio()
-        waitUntil { vm.liveTranscript.value == "Recovered successfully" }
+            // 2. Retry succeeds -> deletes pending WAV and updates lastResultEngineName
+            server1.enqueue(MockResponse().setResponseCode(200).setBody("""{"text": "Recovered successfully"}"""))
+            vm.retryPendingAudio()
+            waitUntil { vm.liveTranscript.value == "Recovered successfully" }
 
-        assertNull("Pending retry should be cleared after success", vm.pendingRetry.value)
-        assertFalse("Transcribed WAV in cacheDir/recordings must be deleted on success", pendingWav.exists())
-        assertEquals("Recovered successfully", vm.liveTranscript.value)
-        assertEquals("Whisper API", vm.lastResultEngineName.value)
-        assertTrue("Outside file must remain untouched", outsideFile.exists())
+            assertNull("Pending retry should be cleared after success", vm.pendingRetry.value)
+            assertFalse("Transcribed WAV in cacheDir/recordings must be deleted on success", pendingWav.exists())
+            assertEquals("Recovered successfully", vm.liveTranscript.value)
+            assertEquals("Whisper API", vm.lastResultEngineName.value)
+            assertTrue("Outside file must remain untouched", outsideFile.exists())
 
-        // 3. Empty Whisper response shows Whisper message, NOT Gemini
-        val emptyWav = File(recDir, "empty_speech.wav").apply { writeBytes(ByteArray(128)) }
-        nextWav = emptyWav
-        server1.enqueue(MockResponse().setResponseCode(200).setBody("""{"text": ""}"""))
-        vm.startRecording()
-        vm.stopRecording()
-        waitUntil { vm.sttStatus.value == SttStatus.NO_SPEECH }
+            // 3. Empty Whisper response shows Whisper message, NOT Gemini
+            val emptyWav = File(recDir, "empty_speech.wav").apply { writeBytes(ByteArray(128)) }
+            nextWav = emptyWav
+            server1.enqueue(MockResponse().setResponseCode(200).setBody("""{"text": ""}"""))
+            vm.startRecording()
+            vm.stopRecording()
+            waitUntil { vm.sttStatus.value == SttStatus.NO_SPEECH }
 
-        val errorMsg = vm.matchError.value.orEmpty()
-        assertTrue("Empty error must mention Whisper, was: '$errorMsg'", errorMsg.contains("Whisper"))
-        assertFalse("Empty error must NOT mention Gemini", errorMsg.contains("Gemini"))
-        assertEquals(SttStatus.NO_SPEECH, vm.sttStatus.value)
-
-        outsideFile.delete()
-        Unit
+            val errorMsg = vm.matchError.value.orEmpty()
+            assertTrue("Empty error must mention Whisper, was: '$errorMsg'", errorMsg.contains("Whisper"))
+            assertFalse("Empty error must NOT mention Gemini", errorMsg.contains("Gemini"))
+            assertEquals(SttStatus.NO_SPEECH, vm.sttStatus.value)
+        } finally {
+            vm.onCleared()
+            outsideFile.delete()
+        }
     }
 }

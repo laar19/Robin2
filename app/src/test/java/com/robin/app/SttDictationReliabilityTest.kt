@@ -3,6 +3,7 @@ package com.robin.app
 import android.app.Application
 import android.os.Looper
 import android.speech.SpeechRecognizer
+import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import com.robin.app.audio.AudioCaptureController
 import com.robin.app.data.TranscriptionDao
@@ -23,20 +24,57 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class SttDictationReliabilityTest {
+
+    @get:Rule
+    val testTimeout = MainThreadTimeoutRule(60, TimeUnit.SECONDS)
+
+    private lateinit var app: RobinApplication
+    private lateinit var testDataStore: TestSettingsDataStore
+    private lateinit var previousContainer: AppContainer
+    private lateinit var vmStore: ViewModelStore
+    private var nextVmKey = 0
+
+    @Before
+    fun setUp() {
+        app = ApplicationProvider.getApplicationContext<Application>() as RobinApplication
+        testDataStore = TestSettingsDataStore()
+        previousContainer = app.replaceContainerForTest(
+            AppContainer(app, settingsRepositoryOverride = testDataStore.repository)
+        )
+        vmStore = ViewModelStore()
+        nextVmKey = 0
+    }
+
+    @After
+    fun tearDown() {
+        vmStore.clear()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        app.replaceContainerForTest(previousContainer)
+        testDataStore.close()
+    }
+
+    private fun track(vm: SttViewModel): SttViewModel {
+        vmStore.put("vm_${nextVmKey++}", vm)
+        return vm
+    }
 
     private class FakeSpeechRecognitionPort : SpeechRecognitionPort {
         override var isOnDevice: Boolean = true
@@ -172,14 +210,17 @@ class SttDictationReliabilityTest {
             dispatcher = Dispatchers.Main.immediate,
             postStopTimeoutMs = 0L
         )
-        val viewModel = SttViewModel(
-            application = app,
-            audioCaptureOverride = fakeAudio,
-            androidSttEngineOverride = engine,
-            repositoryOverride = TranscriptionRepository(fakeDao),
-            ioDispatcher = Dispatchers.Main.immediate,
-            clock = { currentTimeMs },
-            observeCatalogUpdates = false
+        val viewModel = track(
+            SttViewModel(
+                application = app,
+                audioCaptureOverride = fakeAudio,
+                androidSttEngineOverride = engine,
+                repositoryOverride = TranscriptionRepository(fakeDao),
+                ioDispatcher = Dispatchers.Main.immediate,
+                clock = { currentTimeMs },
+                observeCatalogUpdates = false,
+                settingsRepoOverride = testDataStore.repository
+            )
         )
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         return Triple(viewModel, fakePort, Pair(fakeAudio, fakeDao))
@@ -219,14 +260,17 @@ class SttDictationReliabilityTest {
             dispatcher = Dispatchers.Main.immediate,
             postStopTimeoutMs = 0L
         )
-        val vm = SttViewModel(
-            application = app,
-            audioCaptureOverride = fakeAudio,
-            androidSttEngineOverride = engine,
-            repositoryOverride = TranscriptionRepository(fakeDao),
-            ioDispatcher = Dispatchers.Main.immediate,
-            clock = { fakeClockMs },
-            observeCatalogUpdates = false
+        val vm = track(
+            SttViewModel(
+                application = app,
+                audioCaptureOverride = fakeAudio,
+                androidSttEngineOverride = engine,
+                repositoryOverride = TranscriptionRepository(fakeDao),
+                ioDispatcher = Dispatchers.Main.immediate,
+                clock = { fakeClockMs },
+                observeCatalogUpdates = false,
+                settingsRepoOverride = testDataStore.repository
+            )
         )
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         vm.setChosenEngine("android_stt")

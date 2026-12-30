@@ -27,6 +27,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -34,14 +35,20 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowSettings
 import org.robolectric.shadows.ShadowToast
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class ImeAndAccessibilityFixesTest {
 
+    @get:Rule
+    val testTimeout = MainThreadTimeoutRule(60, TimeUnit.SECONDS)
+
     private lateinit var app: RobinApplication
     private lateinit var db: AppDatabase
     private lateinit var transcriptionRepo: TranscriptionRepository
+    private lateinit var testDataStore: TestSettingsDataStore
+    private lateinit var previousContainer: AppContainer
 
     @Before
     fun setUp() {
@@ -50,6 +57,10 @@ class ImeAndAccessibilityFixesTest {
             .allowMainThreadQueries()
             .build()
         transcriptionRepo = TranscriptionRepository(db.transcriptionDao())
+        testDataStore = TestSettingsDataStore()
+        previousContainer = app.replaceContainerForTest(
+            AppContainer(app, settingsRepositoryOverride = testDataStore.repository)
+        )
         VoiceAccessibilityService.passwordCheckOverride = null
         ShadowToast.reset()
     }
@@ -58,7 +69,10 @@ class ImeAndAccessibilityFixesTest {
     fun tearDown() {
         VoiceAccessibilityService.passwordCheckOverride = null
         ShadowSettings.setCanDrawOverlays(false)
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
         db.close()
+        app.replaceContainerForTest(previousContainer)
+        testDataStore.close()
     }
 
     /**
@@ -118,6 +132,24 @@ class ImeAndAccessibilityFixesTest {
             finishComposingCalls++
             composingStart = -1
             composingEnd = -1
+            return true
+        }
+
+        override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence {
+            if (n <= 0 || cursor <= 0) return ""
+            val start = (cursor - n).coerceAtLeast(0)
+            return buffer.substring(start, cursor)
+        }
+
+        override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+            val delStart = (cursor - beforeLength.coerceAtLeast(0)).coerceAtLeast(0)
+            val delEnd = (cursor + afterLength.coerceAtLeast(0)).coerceAtMost(buffer.length)
+            buffer.delete(delStart, delEnd)
+            cursor = delStart
+            if (composingStart >= delStart) {
+                composingStart = -1
+                composingEnd = -1
+            }
             return true
         }
     }
@@ -251,6 +283,8 @@ class ImeAndAccessibilityFixesTest {
             // Normal A -> Password field (never inject into password field!)
             currentField = fieldA
             currentIc = icA
+            runBlocking { testDataStore.repository.setUiLanguage("en") }
+            ime.setUiLanguageForTest("en")
             ime.toggleSpeechRecognition()
             currentField = passwordField
             currentIc = icPassword
@@ -258,7 +292,129 @@ class ImeAndAccessibilityFixesTest {
 
             assertEquals("", icPassword.text)
             assertEquals(0, icPassword.commitCalls)
-            assertEquals(VoiceInputMethodService.FIELD_CHANGED_WARNING, ime.getStatusTextForTest())
+            assertEquals("Field changed: text not inserted", ime.getStatusTextForTest())
+        } finally {
+            scope.cancel()
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun imeRestartOnSameFieldInsertsFinalOnceWithoutDuplicationOrLoss() {
+        val field = EditorInfo().apply {
+            packageName = "com.example.chat"
+            fieldId = 42
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+        val restartedSameField = EditorInfo().apply {
+            packageName = "com.example.chat"
+            fieldId = 42
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+        val ic1 = FakeInputConnection(context = app)
+        var currentField = field
+        var currentIc = ic1
+        val (controller, scope) = buildIme({ currentField }, { currentIc })
+        val ime = controller.get()
+        try {
+            // Case 1: App restarts same field and drops composing text -> final inserted once
+            ime.toggleSpeechRecognition()
+            ime.onPartialResult("hola mun", "hola mun")
+            assertEquals("hola mun", ic1.text)
+
+            val ic2Dropped = FakeInputConnection(initialText = "", context = app)
+            currentField = restartedSameField
+            currentIc = ic2Dropped
+            ime.onStartInput(restartedSameField, restarting = true)
+            ime.onFinalResult("hola mundo")
+            assertEquals("hola mundo ", ic2Dropped.text)
+
+            // Case 2: App restarts same field and confirms partial text -> suffix only, no duplication
+            val ic3 = FakeInputConnection(context = app)
+            currentField = field
+            currentIc = ic3
+            ime.toggleSpeechRecognition()
+            ime.onPartialResult("hola mun", "hola mun")
+
+            val ic4Confirmed = FakeInputConnection(initialText = "hola mun", context = app)
+            currentField = restartedSameField
+            currentIc = ic4Confirmed
+            ime.onStartInput(restartedSameField, restarting = true)
+            ime.onFinalResult("hola mundo")
+            assertEquals("hola mundo ", ic4Confirmed.text)
+
+            // Case 3: App restarts same field, confirms partial, final text corrects earlier word
+            val ic5 = FakeInputConnection(context = app)
+            currentField = field
+            currentIc = ic5
+            ime.toggleSpeechRecognition()
+            ime.onPartialResult("hola mun", "hola mun")
+
+            val ic6Confirmed = FakeInputConnection(initialText = "hola mun", context = app)
+            currentField = restartedSameField
+            currentIc = ic6Confirmed
+            ime.onStartInput(restartedSameField, restarting = true)
+            ime.onFinalResult("ola mundo")
+            assertEquals("ola mundo ", ic6Confirmed.text)
+        } finally {
+            scope.cancel()
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun imeRestartChangingFieldToPasswordOrDifferentFieldBlocksInsertion() {
+        val normalField = EditorInfo().apply {
+            packageName = "com.example.app"
+            fieldId = 7
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+        val passwordOnSameId = EditorInfo().apply {
+            packageName = "com.example.app"
+            fieldId = 7
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val otherField = EditorInfo().apply {
+            packageName = "com.example.app"
+            fieldId = 8
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+        val ic1 = FakeInputConnection(context = app)
+        val icPassword = FakeInputConnection(context = app)
+        val icOther = FakeInputConnection(context = app)
+
+        var currentField = normalField
+        var currentIc = ic1
+        val (controller, scope) = buildIme({ currentField }, { currentIc })
+        val ime = controller.get()
+        try {
+            // Restart turning field into password -> must NOT insert and warns in ES
+            runBlocking { testDataStore.repository.setUiLanguage("es") }
+            ime.setUiLanguageForTest("es")
+            ime.toggleSpeechRecognition()
+            currentField = passwordOnSameId
+            currentIc = icPassword
+            ime.onStartInput(passwordOnSameId, restarting = true)
+            ime.onFinalResult("clave secreta")
+
+            assertEquals("", icPassword.text)
+            assertEquals(0, icPassword.commitCalls)
+            assertEquals("Cambiaste de campo: texto no insertado", ime.getStatusTextForTest())
+
+            // Restart with different fieldId -> must NOT insert and warns in EN
+            currentField = normalField
+            currentIc = ic1
+            runBlocking { testDataStore.repository.setUiLanguage("en") }
+            ime.setUiLanguageForTest("en")
+            ime.toggleSpeechRecognition()
+            currentField = otherField
+            currentIc = icOther
+            ime.onStartInput(otherField, restarting = true)
+            ime.onFinalResult("otro campo")
+
+            assertEquals("", icOther.text)
+            assertEquals(0, icOther.commitCalls)
+            assertEquals("Field changed: text not inserted", ime.getStatusTextForTest())
         } finally {
             scope.cancel()
             controller.destroy()

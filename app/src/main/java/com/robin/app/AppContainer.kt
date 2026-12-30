@@ -24,7 +24,8 @@ import kotlinx.coroutines.flow.first
  */
 class AppContainer(
     val application: Application,
-    private val secureStorageOverride: SecureStorage? = null
+    private val secureStorageOverride: SecureStorage? = null,
+    private val settingsRepositoryOverride: SettingsRepository? = null
 ) {
 
     // Database & Repositories
@@ -37,7 +38,7 @@ class AppContainer(
     }
 
     val settingsRepository: SettingsRepository by lazy {
-        SettingsRepository(application)
+        settingsRepositoryOverride ?: SettingsRepository(application)
     }
 
     val secureStorage: SecureStorage by lazy {

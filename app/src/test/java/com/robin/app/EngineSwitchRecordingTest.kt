@@ -3,6 +3,8 @@ package com.robin.app
 import android.app.Application
 import android.content.Context
 import android.os.Looper
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
 import androidx.test.core.app.ApplicationProvider
 import com.robin.app.audio.AudioCaptureController
 import com.robin.app.data.RobinUserSettings
@@ -20,20 +22,39 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class EngineSwitchRecordingTest {
+
+    @get:Rule
+    val testTimeout = MainThreadTimeoutRule(60, TimeUnit.SECONDS)
+
+    private lateinit var testDataStore: TestSettingsDataStore
+
+    @Before
+    fun setUp() {
+        testDataStore = TestSettingsDataStore()
+    }
+
+    @After
+    fun tearDown() {
+        testDataStore.close()
+    }
 
     private class TrackingAudioCapture(
         private val wavDir: File? = null
@@ -159,7 +180,9 @@ class EngineSwitchRecordingTest {
         override suspend fun trimOldest(excessCount: Int) {}
     }
 
-    private class InMemorySettingsRepository(context: Context) : SettingsRepository(context) {
+    private class InMemorySettingsRepository(
+        dataStore: DataStore<Preferences>
+    ) : SettingsRepository(dataStore) {
         private val state = MutableStateFlow(RobinUserSettings())
         override val userSettingsFlow: Flow<RobinUserSettings> = state
         override suspend fun setDefaultSttEngine(engine: String) {
@@ -201,7 +224,7 @@ class EngineSwitchRecordingTest {
             repositoryOverride = TranscriptionRepository(dao),
             ioDispatcher = Dispatchers.Main.immediate,
             observeCatalogUpdates = false,
-            settingsRepoOverride = InMemorySettingsRepository(app)
+            settingsRepoOverride = InMemorySettingsRepository(testDataStore.dataStore)
         )
         try {
             Shadows.shadowOf(Looper.getMainLooper()).idle()
@@ -296,7 +319,7 @@ class EngineSwitchRecordingTest {
             repositoryOverride = TranscriptionRepository(dao),
             ioDispatcher = Dispatchers.Main.immediate,
             observeCatalogUpdates = false,
-            settingsRepoOverride = InMemorySettingsRepository(app)
+            settingsRepoOverride = InMemorySettingsRepository(testDataStore.dataStore)
         )
         Shadows.shadowOf(Looper.getMainLooper()).idle()
 
@@ -328,7 +351,7 @@ class EngineSwitchRecordingTest {
             repositoryOverride = TranscriptionRepository(dao),
             ioDispatcher = Dispatchers.Main.immediate,
             observeCatalogUpdates = false,
-            settingsRepoOverride = InMemorySettingsRepository(app)
+            settingsRepoOverride = InMemorySettingsRepository(testDataStore.dataStore)
         )
         try {
             Shadows.shadowOf(Looper.getMainLooper()).idle()
@@ -380,7 +403,7 @@ class EngineSwitchRecordingTest {
             repositoryOverride = TranscriptionRepository(dao),
             ioDispatcher = Dispatchers.Main.immediate,
             observeCatalogUpdates = false,
-            settingsRepoOverride = InMemorySettingsRepository(app)
+            settingsRepoOverride = InMemorySettingsRepository(testDataStore.dataStore)
         )
         try {
             Shadows.shadowOf(Looper.getMainLooper()).idle()
@@ -436,7 +459,7 @@ class EngineSwitchRecordingTest {
                 repositoryOverride = TranscriptionRepository(dao),
                 ioDispatcher = Dispatchers.Main.immediate,
                 observeCatalogUpdates = false,
-                settingsRepoOverride = InMemorySettingsRepository(app)
+                settingsRepoOverride = InMemorySettingsRepository(testDataStore.dataStore)
             )
             try {
                 Shadows.shadowOf(Looper.getMainLooper()).idle()

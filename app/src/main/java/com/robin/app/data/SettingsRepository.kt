@@ -5,9 +5,11 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.datastore.preferences.SharedPreferencesMigration
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import java.io.IOException
 
 val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -37,7 +39,10 @@ data class RobinUserSettings(
     val audioLanguage: String = "es"
 )
 
-open class SettingsRepository(private val context: Context) {
+open class SettingsRepository(
+    private val dataStore: DataStore<Preferences>
+) {
+    constructor(context: Context) : this(context.settingsDataStore)
 
     companion object {
         val KEY_UI_LANGUAGE = stringPreferencesKey("ui_language")
@@ -54,7 +59,7 @@ open class SettingsRepository(private val context: Context) {
         val KEY_AUDIO_LANGUAGE = stringPreferencesKey("audio_language")
     }
 
-    open val userSettingsFlow: Flow<RobinUserSettings> = context.settingsDataStore.data
+    open val userSettingsFlow: Flow<RobinUserSettings> = dataStore.data
         .catch { exception ->
             if (exception is IOException) {
                 emit(emptyPreferences())
@@ -79,51 +84,57 @@ open class SettingsRepository(private val context: Context) {
             )
         }
 
+    private suspend fun update(transform: (MutablePreferences) -> Unit) {
+        withContext(Dispatchers.IO) {
+            dataStore.edit(transform)
+        }
+    }
+
     suspend fun setUiLanguage(lang: String) {
-        context.settingsDataStore.edit { it[KEY_UI_LANGUAGE] = lang }
+        update { it[KEY_UI_LANGUAGE] = lang }
     }
 
     suspend fun setDarkMode(enabled: Boolean) {
-        context.settingsDataStore.edit { it[KEY_IS_DARK_MODE] = enabled }
+        update { it[KEY_IS_DARK_MODE] = enabled }
     }
 
     suspend fun setWhisperApiEndpoint(endpoint: String) {
-        context.settingsDataStore.edit { it[KEY_WHISPER_ENDPOINT] = endpoint }
+        update { it[KEY_WHISPER_ENDPOINT] = endpoint }
     }
 
     suspend fun setSttModelName(name: String) {
-        context.settingsDataStore.edit { it[KEY_STT_MODEL_NAME] = name }
+        update { it[KEY_STT_MODEL_NAME] = name }
     }
 
     suspend fun setTtsModelName(name: String) {
-        context.settingsDataStore.edit { it[KEY_TTS_MODEL_NAME] = name }
+        update { it[KEY_TTS_MODEL_NAME] = name }
     }
 
     suspend fun setGeminiModelName(name: String) {
-        context.settingsDataStore.edit { it[KEY_GEMINI_MODEL_NAME] = name }
+        update { it[KEY_GEMINI_MODEL_NAME] = name }
     }
 
     suspend fun setSaveImeFloatingHistory(enabled: Boolean) {
-        context.settingsDataStore.edit { it[KEY_SAVE_IME_FLOATING_HISTORY] = enabled }
+        update { it[KEY_SAVE_IME_FLOATING_HISTORY] = enabled }
     }
 
     suspend fun setDownloadWifiOnly(enabled: Boolean) {
-        context.settingsDataStore.edit { it[KEY_DOWNLOAD_WIFI_ONLY] = enabled }
+        update { it[KEY_DOWNLOAD_WIFI_ONLY] = enabled }
     }
 
     suspend fun setMaxHistoryItemsLimit(limit: Int) {
-        context.settingsDataStore.edit { it[KEY_MAX_HISTORY_ITEMS] = limit }
+        update { it[KEY_MAX_HISTORY_ITEMS] = limit }
     }
 
     open suspend fun setDefaultSttEngine(engine: String) {
-        context.settingsDataStore.edit { it[KEY_DEFAULT_STT_ENGINE] = engine }
+        update { it[KEY_DEFAULT_STT_ENGINE] = engine }
     }
 
     suspend fun setDefaultTtsEngine(engine: String) {
-        context.settingsDataStore.edit { it[KEY_DEFAULT_TTS_ENGINE] = engine }
+        update { it[KEY_DEFAULT_TTS_ENGINE] = engine }
     }
 
     suspend fun setAudioLanguage(lang: String) {
-        context.settingsDataStore.edit { it[KEY_AUDIO_LANGUAGE] = lang }
+        update { it[KEY_AUDIO_LANGUAGE] = lang }
     }
 }

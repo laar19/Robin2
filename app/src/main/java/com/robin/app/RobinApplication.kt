@@ -28,6 +28,12 @@ class RobinApplication : Application() {
         }
     }
 
+    internal fun replaceContainerForTest(newContainer: AppContainer): AppContainer {
+        val previous = container
+        container = newContainer
+        return previous
+    }
+
     companion object {
         lateinit var instance: RobinApplication
             private set

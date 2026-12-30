@@ -24,6 +24,8 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import com.robin.app.speech.ModelDownloadManager
 import com.robin.app.ui.screens.SettingsScreen
@@ -34,8 +36,10 @@ import com.robin.app.viewmodel.HistoryViewModel
 import com.robin.app.viewmodel.SettingsViewModel
 import com.robin.app.viewmodel.SttViewModel
 import com.robin.app.viewmodel.TtsViewModel
+import org.junit.After
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -43,13 +47,47 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class RobinComposeUiTest {
 
     @get:Rule
+    val testTimeout = MainThreadTimeoutRule(60, TimeUnit.SECONDS)
+
+    @get:Rule
     val composeTestRule = createComposeRule()
+
+    private lateinit var app: RobinApplication
+    private lateinit var testDataStore: TestSettingsDataStore
+    private lateinit var previousContainer: AppContainer
+    private lateinit var vmStore: ViewModelStore
+    private var nextVmKey = 0
+
+    @Before
+    fun setUp() {
+        app = ApplicationProvider.getApplicationContext<Application>() as RobinApplication
+        testDataStore = TestSettingsDataStore()
+        previousContainer = app.replaceContainerForTest(
+            AppContainer(app, settingsRepositoryOverride = testDataStore.repository)
+        )
+        vmStore = ViewModelStore()
+        nextVmKey = 0
+    }
+
+    @After
+    fun tearDown() {
+        vmStore.clear()
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        app.replaceContainerForTest(previousContainer)
+        testDataStore.close()
+    }
+
+    private fun <T : ViewModel> track(vm: T): T {
+        vmStore.put("vm_${nextVmKey++}", vm)
+        return vm
+    }
 
     @Test
     fun testUninstalledEngineShowsDownloadButton() {
@@ -61,7 +99,7 @@ class RobinComposeUiTest {
         ModelDownloadManager.deleteModel(app, ModelDownloadManager.PIPER_ES)
         ModelDownloadManager.deleteModel(app, ModelDownloadManager.PIPER_EN)
 
-        val sttViewModel = SttViewModel(app)
+        val sttViewModel = track(SttViewModel(app))
 
         composeTestRule.setContent {
             MyApplicationTheme {
@@ -89,7 +127,7 @@ class RobinComposeUiTest {
     @Test
     fun testApiKeyFieldHiddenByDefaultAndToggled() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val settingsViewModel = SettingsViewModel(app)
+        val settingsViewModel = track(SettingsViewModel(app))
 
         composeTestRule.setContent {
             MyApplicationTheme {
@@ -126,10 +164,10 @@ class RobinComposeUiTest {
     @Test
     fun testSettingsButtonAccessibleAt320dpWithLargeFontAndNavigatesToSettings() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val sttViewModel = SttViewModel(app)
-        val ttsViewModel = TtsViewModel(app)
-        val historyViewModel = HistoryViewModel(app)
-        val settingsViewModel = SettingsViewModel(app)
+        val sttViewModel = track(SttViewModel(app))
+        val ttsViewModel = track(TtsViewModel(app))
+        val historyViewModel = track(HistoryViewModel(app))
+        val settingsViewModel = track(SettingsViewModel(app))
 
         composeTestRule.setContent {
             val baseDensity = LocalDensity.current
@@ -182,7 +220,7 @@ class RobinComposeUiTest {
         }
 
         try {
-            val sttViewModel = SttViewModel(app)
+            val sttViewModel = track(SttViewModel(app))
             composeTestRule.setContent {
                 MyApplicationTheme {
                     SttScreen(viewModel = sttViewModel, onNavigateToSettings = {})
@@ -201,7 +239,7 @@ class RobinComposeUiTest {
     @Test
     fun testAccessibilityConsentDialogCancelDoesNotLaunchSettings() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val settingsViewModel = SettingsViewModel(app)
+        val settingsViewModel = track(SettingsViewModel(app))
         shadowOf(app).clearNextStartedActivities()
 
         composeTestRule.setContent {
@@ -235,10 +273,10 @@ class RobinComposeUiTest {
     @Test
     fun testImportMediaButtonReachableAndAboveBottomBarAt320x568dp() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val sttViewModel = SttViewModel(app)
-        val ttsViewModel = TtsViewModel(app)
-        val historyViewModel = HistoryViewModel(app)
-        val settingsViewModel = SettingsViewModel(app)
+        val sttViewModel = track(SttViewModel(app))
+        val ttsViewModel = track(TtsViewModel(app))
+        val historyViewModel = track(HistoryViewModel(app))
+        val settingsViewModel = track(SettingsViewModel(app))
 
         composeTestRule.setContent {
             MyApplicationTheme {

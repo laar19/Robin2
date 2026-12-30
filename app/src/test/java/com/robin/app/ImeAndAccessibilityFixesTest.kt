@@ -10,6 +10,8 @@ import android.widget.EditText
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.robin.app.data.AppDatabase
+import com.robin.app.data.RobinUserSettings
+import com.robin.app.data.SettingsRepository
 import com.robin.app.data.TranscriptionRepository
 import com.robin.app.speech.accessibility.VoiceAccessibilityService
 import com.robin.app.speech.floating.FloatingVoiceService
@@ -19,6 +21,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -48,6 +52,8 @@ class ImeAndAccessibilityFixesTest {
     private lateinit var db: AppDatabase
     private lateinit var transcriptionRepo: TranscriptionRepository
     private lateinit var testDataStore: TestSettingsDataStore
+    private lateinit var uiSettingsFlow: MutableStateFlow<RobinUserSettings>
+    private lateinit var fakeSettingsRepo: SettingsRepository
     private lateinit var previousContainer: AppContainer
 
     @Before
@@ -58,6 +64,10 @@ class ImeAndAccessibilityFixesTest {
             .build()
         transcriptionRepo = TranscriptionRepository(db.transcriptionDao())
         testDataStore = TestSettingsDataStore()
+        uiSettingsFlow = MutableStateFlow(RobinUserSettings(uiLanguage = "es"))
+        fakeSettingsRepo = object : SettingsRepository(app) {
+            override val userSettingsFlow: Flow<RobinUserSettings> = uiSettingsFlow
+        }
         previousContainer = app.replaceContainerForTest(
             AppContainer(app, settingsRepositoryOverride = testDataStore.repository)
         )
@@ -158,14 +168,16 @@ class ImeAndAccessibilityFixesTest {
         editorInfoProvider: () -> EditorInfo?,
         icProvider: () -> FakeInputConnection?
     ): Pair<org.robolectric.android.controller.ServiceController<VoiceInputMethodService>, CoroutineScope> {
-        val controller = Robolectric.buildService(VoiceInputMethodService::class.java).create()
+        val controller = Robolectric.buildService(VoiceInputMethodService::class.java)
         val ime = controller.get()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        ime.settingsRepoOverride = fakeSettingsRepo
         ime.serviceScope = scope
         ime.transcriptionRepoOverride = transcriptionRepo
         ime.recordAudioPermissionOverride = { true }
         ime.editorInfoOverride = editorInfoProvider
         ime.inputConnectionOverride = icProvider
+        controller.create()
         ime.onCreateInputView()
         return controller to scope
     }
@@ -284,7 +296,7 @@ class ImeAndAccessibilityFixesTest {
             // Normal A -> Password field (never inject into password field!)
             currentField = fieldA
             currentIc = icA
-            runBlocking { testDataStore.repository.setUiLanguage("en") }
+            uiSettingsFlow.value = uiSettingsFlow.value.copy(uiLanguage = "en")
             ime.setUiLanguageForTest("en")
             ime.toggleSpeechRecognition()
             currentField = passwordField
@@ -390,7 +402,7 @@ class ImeAndAccessibilityFixesTest {
         val ime = controller.get()
         try {
             // Restart turning field into password -> must NOT insert and warns in ES
-            runBlocking { testDataStore.repository.setUiLanguage("es") }
+            uiSettingsFlow.value = uiSettingsFlow.value.copy(uiLanguage = "es")
             ime.setUiLanguageForTest("es")
             ime.toggleSpeechRecognition()
             currentField = passwordOnSameId
@@ -405,7 +417,7 @@ class ImeAndAccessibilityFixesTest {
             // Restart with different fieldId -> must NOT insert and warns in EN
             currentField = normalField
             currentIc = ic1
-            runBlocking { testDataStore.repository.setUiLanguage("en") }
+            uiSettingsFlow.value = uiSettingsFlow.value.copy(uiLanguage = "en")
             ime.setUiLanguageForTest("en")
             ime.toggleSpeechRecognition()
             currentField = otherField
@@ -526,16 +538,19 @@ class ImeAndAccessibilityFixesTest {
         val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.clearPrimaryClip()
 
-        val controller = Robolectric.buildService(FloatingVoiceService::class.java).create()
+        val controller = Robolectric.buildService(FloatingVoiceService::class.java)
         val service = controller.get()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        service.settingsRepoOverride = fakeSettingsRepo
         service.serviceScope = scope
         service.transcriptionRepoOverride = transcriptionRepo
 
         try {
+            controller.create()
             VoiceAccessibilityService.passwordCheckOverride = { true }
 
             // ES message
+            uiSettingsFlow.value = uiSettingsFlow.value.copy(uiLanguage = "es")
             service.setUiLanguageForTest("es")
             ShadowToast.reset()
             service.onFinalResult("ClaveUltraSecreta")
@@ -547,6 +562,7 @@ class ImeAndAccessibilityFixesTest {
             assertNull(ShadowToast.getTextOfLatestToast())
 
             // EN message
+            uiSettingsFlow.value = uiSettingsFlow.value.copy(uiLanguage = "en")
             service.setUiLanguageForTest("en")
             ShadowToast.reset()
             service.onFinalResult("AnotherSecret")

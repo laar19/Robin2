@@ -7,11 +7,18 @@ import android.content.Intent
 import android.service.quicksettings.Tile
 import android.view.inputmethod.EditorInfo
 import androidx.test.core.app.ApplicationProvider
+import com.robin.app.data.RobinUserSettings
+import com.robin.app.data.SettingsRepository
 import com.robin.app.speech.floating.FloatingVoiceService
 import com.robin.app.speech.ime.VoiceInputMethodService
 import com.robin.app.speech.tile.QuickTileVoiceService
 import com.robin.app.ui.navigation.Screen
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -184,16 +191,26 @@ class MicPermissionAndForegroundServiceTest {
 
     @Test
     fun imeWithoutMicPermissionShowsEsEnMessageAndOpenRobinButton() {
-        val controller = Robolectric.buildService(VoiceInputMethodService::class.java).create()
+        val controller = Robolectric.buildService(VoiceInputMethodService::class.java)
         val ime = controller.get()
+        val settingsFlow = MutableStateFlow(RobinUserSettings(uiLanguage = "es"))
+        val fakeSettingsRepo = object : SettingsRepository(app) {
+            override val userSettingsFlow: Flow<RobinUserSettings> = settingsFlow
+        }
+        val testScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         var openedIntent: Intent? = null
+        ime.settingsRepoOverride = fakeSettingsRepo
+        ime.serviceScope = testScope
         ime.recordAudioPermissionOverride = { false }
         ime.editorInfoOverride = { EditorInfo() }
         ime.openAppIntentOverride = { openedIntent = it }
-        ime.onCreateInputView()
 
         try {
+            controller.create()
+            ime.onCreateInputView()
+
             // ES
+            settingsFlow.value = settingsFlow.value.copy(uiLanguage = "es")
             ime.setUiLanguageForTest("es")
             ime.toggleSpeechRecognition()
             assertEquals(VoiceInputMethodService.micPermissionRequiredMessage("es"), ime.getStatusTextForTest())
@@ -207,6 +224,7 @@ class MicPermissionAndForegroundServiceTest {
             assertTrue(openedIntent?.getBooleanExtra(MainActivity.EXTRA_REQUEST_MIC, false) == true)
 
             // EN
+            settingsFlow.value = settingsFlow.value.copy(uiLanguage = "en")
             ime.setUiLanguageForTest("en")
             ime.toggleSpeechRecognition()
             assertEquals(VoiceInputMethodService.micPermissionRequiredMessage("en"), ime.getStatusTextForTest())
@@ -218,7 +236,7 @@ class MicPermissionAndForegroundServiceTest {
             ime.onStartInput(EditorInfo(), restarting = false)
             assertFalse(ime.isPermissionButtonVisibleForTest())
         } finally {
-            ime.serviceScope.cancel()
+            testScope.cancel()
             controller.destroy()
         }
     }

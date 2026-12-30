@@ -43,7 +43,9 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -77,6 +79,7 @@ class ModelDownloadWorkerIntegrationTest {
             .retryOnConnectionFailure(false)
             .build()
         ModelDownloadWorker.storageCheckOverride = { _, _ -> true }
+        ModelDownloadWorker.lastRetryReason = null
     }
 
     @After
@@ -84,6 +87,7 @@ class ModelDownloadWorkerIntegrationTest {
         ModelDownloadWorker.catalogOverride = null
         ModelDownloadWorker.httpClientOverride = null
         ModelDownloadWorker.storageCheckOverride = null
+        ModelDownloadWorker.lastRetryReason = null
         ModelDownloadManager.workEnqueuerOverride = null
         destDir.deleteRecursively()
         try {
@@ -117,12 +121,17 @@ class ModelDownloadWorkerIntegrationTest {
         return bytes to sha
     }
 
-    private fun registerModel(bytes: ByteArray, sha256: String, path: String = "/model.zip"): SpeechModel {
+    private fun registerModel(
+        bytes: ByteArray,
+        sha256: String,
+        path: String = "/model.zip",
+        targetServer: MockWebServer = server
+    ): SpeechModel {
         val model = SpeechModel(
             id = modelId,
             name = "Vosk Test",
             category = "STT",
-            url = server.url(path).toString(),
+            url = targetServer.url(path).toString(),
             sizeBytes = bytes.size.toLong(),
             sha256 = sha256,
             type = "zip",
@@ -130,6 +139,18 @@ class ModelDownloadWorkerIntegrationTest {
         )
         ModelDownloadWorker.catalogOverride = listOf(model)
         return model
+    }
+
+    private fun newHttpClient(): OkHttpClient {
+        return OkHttpClient.Builder()
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private fun formatDiagnostics(targetPartFile: File, requests: List<String>): String {
+        val partLen = if (targetPartFile.exists()) targetPartFile.length() else -1L
+        return "retryReason=${ModelDownloadWorker.lastRetryReason}, requests=$requests, partBytes=$partLen (exists=${targetPartFile.exists()})"
     }
 
     private fun buildWorker(): ModelDownloadWorker {
@@ -163,51 +184,116 @@ class ModelDownloadWorkerIntegrationTest {
     @Test
     fun midDownloadSocketCutResumesWithHttpRangeUntilInstalled() = runBlocking {
         val (zipBytes, sha) = buildValidVoskZip()
-        registerModel(zipBytes, sha)
-
         val splitIndex = zipBytes.size / 2
         val firstHalf = zipBytes.copyOfRange(0, splitIndex)
+        val receivedRequests = CopyOnWriteArrayList<String>()
+        val cutSent = AtomicBoolean(false)
 
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Length", zipBytes.size)
-                .setBody(Buffer().write(firstHalf))
-                .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
-        )
+        val localServer = MockWebServer()
+        localServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val rangeHeader = request.getHeader("Range")
+                receivedRequests.add("${request.method} ${request.path} Range=${rangeHeader ?: "<none>"}")
 
-        // First attempt cuts mid-body -> Result.retry() preserving .part
-        val firstResult = buildWorker().doWork()
-        assertTrue("Expected Result.retry() after socket cut, got $firstResult", firstResult is Result.Retry)
-        assertTrue("Partial .part must be preserved", partFile.exists())
-        assertTrue("Partial .part must contain downloaded bytes", partFile.length() > 0L && partFile.length() < zipBytes.size)
-        assertFalse(ModelDownloadManager.isModelDownloaded(context, modelId))
+                if (rangeHeader == null) {
+                    return if (cutSent.compareAndSet(false, true)) {
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setHeader("Content-Length", zipBytes.size)
+                            .setHeader("Connection", "close")
+                            .setBody(Buffer().write(firstHalf))
+                            .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+                    } else {
+                        MockResponse().setResponseCode(400).setBody("Unexpected duplicate request without Range")
+                    }
+                }
 
-        val savedBytes = partFile.length().toInt()
-        val remaining = zipBytes.copyOfRange(savedBytes, zipBytes.size)
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(206)
-                .setHeader("Content-Range", "bytes $savedBytes-${zipBytes.size - 1}/${zipBytes.size}")
-                .setHeader("Content-Length", remaining.size)
-                .setBody(Buffer().write(remaining))
-        )
+                val match = Regex("^bytes=(\\d+)-$").matchEntire(rangeHeader.trim())
+                val startByte = match?.groupValues?.get(1)?.toIntOrNull()
+                if (startByte == null || startByte <= 0 || startByte >= zipBytes.size) {
+                    return MockResponse().setResponseCode(416)
+                }
 
-        // First request had no Range header
-        val req1 = server.takeRequest(5, TimeUnit.SECONDS)
-        assertNotNull(req1)
+                val remaining = zipBytes.copyOfRange(startByte, zipBytes.size)
+                return MockResponse()
+                    .setResponseCode(206)
+                    .setHeader("Content-Range", "bytes $startByte-${zipBytes.size - 1}/${zipBytes.size}")
+                    .setHeader("Content-Length", remaining.size)
+                    .setHeader("Connection", "close")
+                    .setBody(Buffer().write(remaining))
+            }
+        }
+        localServer.start()
 
-        // Second attempt resumes with Range -> installs completely
-        val secondResult = buildWorker().doWork()
-        assertTrue("Expected Result.success() after resume, got $secondResult", secondResult is Result.Success)
+        val previousClient = ModelDownloadWorker.httpClientOverride
+        try {
+            registerModel(zipBytes, sha, targetServer = localServer)
 
-        val req2 = server.takeRequest(5, TimeUnit.SECONDS)
-        assertNotNull(req2)
-        assertEquals("bytes=$savedBytes-", req2!!.getHeader("Range"))
+            // First attempt cuts mid-body -> Result.retry() preserving .part
+            ModelDownloadWorker.lastRetryReason = null
+            val firstClient = newHttpClient()
+            ModelDownloadWorker.httpClientOverride = firstClient
+            val firstResult = try {
+                buildWorker().doWork()
+            } finally {
+                firstClient.dispatcher.executorService.shutdown()
+                firstClient.connectionPool.evictAll()
+            }
+            assertTrue(
+                "Expected Result.retry() after socket cut, got $firstResult; ${formatDiagnostics(partFile, receivedRequests)}",
+                firstResult is Result.Retry
+            )
+            assertTrue(
+                "Partial .part must be preserved; ${formatDiagnostics(partFile, receivedRequests)}",
+                partFile.exists()
+            )
+            assertTrue(
+                "Partial .part must contain downloaded bytes; ${formatDiagnostics(partFile, receivedRequests)}",
+                partFile.length() > 0L && partFile.length() < zipBytes.size
+            )
+            assertFalse(ModelDownloadManager.isModelDownloaded(context, modelId))
 
-        assertTrue(ModelDownloadManager.isModelDownloaded(context, modelId))
-        assertFalse(partFile.exists())
-        assertFalse(ModelDownloadWorker.retryStateFile(destDir, modelId).exists())
+            val savedBytes = partFile.length().toInt()
+
+            // Second attempt uses a fresh client and resumes with Range -> installs completely
+            ModelDownloadWorker.lastRetryReason = null
+            val secondClient = newHttpClient()
+            ModelDownloadWorker.httpClientOverride = secondClient
+            val secondResult = try {
+                buildWorker().doWork()
+            } finally {
+                secondClient.dispatcher.executorService.shutdown()
+                secondClient.connectionPool.evictAll()
+            }
+            assertTrue(
+                "Expected Result.success() after resume, got $secondResult; ${formatDiagnostics(partFile, receivedRequests)}",
+                secondResult is Result.Success
+            )
+
+            assertEquals(
+                "Expected exactly 2 HTTP requests; ${formatDiagnostics(partFile, receivedRequests)}",
+                2,
+                receivedRequests.size
+            )
+            assertTrue(
+                "First request must have no Range header; ${formatDiagnostics(partFile, receivedRequests)}",
+                receivedRequests[0].endsWith("Range=<none>")
+            )
+            assertTrue(
+                "Second request must send Range=bytes=$savedBytes-; ${formatDiagnostics(partFile, receivedRequests)}",
+                receivedRequests[1].endsWith("Range=bytes=$savedBytes-")
+            )
+
+            assertTrue(ModelDownloadManager.isModelDownloaded(context, modelId))
+            assertFalse(partFile.exists())
+            assertFalse(ModelDownloadWorker.retryStateFile(destDir, modelId).exists())
+        } finally {
+            ModelDownloadWorker.httpClientOverride = previousClient
+            try {
+                localServer.shutdown()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     @Test

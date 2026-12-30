@@ -22,6 +22,7 @@ import com.robin.app.speech.DownloadStatus
 import com.robin.app.speech.ModelDownloadManager
 import com.robin.app.ui.components.RobinHeaderSection
 import com.robin.app.ui.components.TextStyleWithSafeSize
+import com.robin.app.ui.components.rememberRunAfterOptionalNotificationPermission
 import com.robin.app.ui.components.verticalScrollAndCompactLayout
 import com.robin.app.viewmodel.TtsViewModel
 
@@ -167,7 +168,8 @@ fun TtsScreen(
                             DownloadStatus.DOWNLOADING -> if (uiLanguage == "en") "Downloading..." else "Descargando..."
                             else -> if (uiLanguage == "en") "Download" else "Descargar"
                         }
-                        Button(onClick = { viewModel.downloadPiperModel("piper_es") }) {
+                        val runAfterNotifPermission = rememberRunAfterOptionalNotificationPermission()
+                        Button(onClick = { runAfterNotifPermission { viewModel.downloadPiperModel("piper_es") } }) {
                             Text(btnLabel, fontSize = 10.sp)
                         }
                     }

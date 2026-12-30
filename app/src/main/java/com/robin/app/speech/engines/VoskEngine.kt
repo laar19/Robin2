@@ -19,8 +19,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
+import com.robin.app.audio.WavReader
 import java.io.File
-import java.io.FileInputStream
 
 @JsonClass(generateAdapter = true)
 data class VoskTextResult(
@@ -426,37 +426,37 @@ class VoskEngine @JvmOverloads constructor(
     }
 
     override suspend fun transcribe(file: File, lang: String): Result<String> = withContext(ioDispatcher) {
-        if (!file.exists() || file.length() <= 44L) {
+        if (!file.exists() || file.length() <= 12L) {
             return@withContext Result.failure(IllegalArgumentException("Archivo de audio vacío o inexistente"))
         }
 
         var session: VoskSession? = null
         try {
-            session = createSession(lang)
             val fullResult = StringBuilder()
-
-            FileInputStream(file).use { fis ->
-                // Skip 44-byte standard RIFF WAV header
-                fis.skip(44)
+            WavReader.openDataByteStream(file).use { dataStream ->
+                if (dataStream.header.dataSizeBytes <= 0L) {
+                    return@withContext Result.failure(IllegalArgumentException("El archivo WAV no contiene muestras de audio"))
+                }
+                session = createSession(lang)
                 val byteBuffer = ByteArray(4096)
                 var readBytes: Int
-                while (fis.read(byteBuffer).also { readBytes = it } != -1) {
-                    if (session.acceptWaveFormBytes(byteBuffer, readBytes)) {
-                        val text = parseVoskText(session.getResultJson())
+                while (dataStream.read(byteBuffer).also { readBytes = it } != -1) {
+                    if (session!!.acceptWaveFormBytes(byteBuffer, readBytes)) {
+                        val text = parseVoskText(session!!.getResultJson())
                         if (text.isNotBlank()) {
                             if (fullResult.isNotEmpty()) fullResult.append(" ")
                             fullResult.append(text)
                         }
                     }
                 }
-                val finalText = parseVoskText(session.getFinalResultJson())
+                val finalText = parseVoskText(session!!.getFinalResultJson())
                 if (finalText.isNotBlank()) {
                     if (fullResult.isNotEmpty()) fullResult.append(" ")
                     fullResult.append(finalText)
                 }
             }
 
-            session.close()
+            session?.close()
             Result.success(fullResult.toString().trim())
         } catch (e: Exception) {
             try {

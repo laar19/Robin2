@@ -1,15 +1,19 @@
 package com.robin.app.speech.tile
 
 import android.app.PendingIntent
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
-import android.util.Log
 import android.widget.Toast
+import com.robin.app.MainActivity
 import com.robin.app.speech.floating.FloatingVoiceService
+import com.robin.app.ui.navigation.Screen
+import java.util.Locale
 
 /**
  * Quick Settings Tile service that allows enabling/disabling the floating voice
@@ -17,7 +21,29 @@ import com.robin.app.speech.floating.FloatingVoiceService
  */
 class QuickTileVoiceService : TileService() {
 
-    private val TAG = "QuickTileVoiceService"
+    companion object {
+        fun requestRefresh(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                try {
+                    requestListeningState(
+                        context.applicationContext,
+                        ComponentName(context.applicationContext, QuickTileVoiceService::class.java)
+                    )
+                } catch (_: Exception) {
+                    // Safe no-op in tests or environments without QS service
+                }
+            }
+        }
+    }
+
+    internal var overlayPermissionOverride: (() -> Boolean)? = null
+    internal var launchIntentOverride: ((Intent) -> Unit)? = null
+
+    private fun uiLang(): String =
+        if (Locale.getDefault().language == "en") "en" else "es"
+
+    private fun canDrawOverlaysCompat(): Boolean =
+        overlayPermissionOverride?.invoke() ?: Settings.canDrawOverlays(this)
 
     override fun onStartListening() {
         super.onStartListening()
@@ -26,36 +52,85 @@ class QuickTileVoiceService : TileService() {
 
     override fun onClick() {
         super.onClick()
+        val lang = uiLang()
 
-        if (!Settings.canDrawOverlays(this)) {
-            Toast.makeText(this, "Se requiere permiso de superposición para la burbuja", Toast.LENGTH_LONG).show()
+        if (!FloatingVoiceService.hasRecordAudioPermission(this)) {
+            setTileInactive()
+            Toast.makeText(
+                this,
+                FloatingVoiceService.micPermissionRequiredMessage(lang),
+                Toast.LENGTH_LONG
+            ).show()
+            val openAppIntent = Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                putExtra(MainActivity.EXTRA_OPEN_SCREEN, Screen.SystemAccess.route)
+                putExtra(MainActivity.EXTRA_REQUEST_MIC, true)
+            }
+            openIntentAndCollapse(openAppIntent)
+            return
+        }
+
+        if (!canDrawOverlaysCompat()) {
+            setTileInactive()
+            Toast.makeText(
+                this,
+                if (lang == "en") "Overlay permission is required for the floating bubble"
+                else "Se requiere permiso de superposición para la burbuja",
+                Toast.LENGTH_LONG
+            ).show()
             val overlayIntent = Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:$packageName")
             ).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val pendingIntent = PendingIntent.getActivity(
-                    this, 0, overlayIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                startActivityAndCollapse(pendingIntent)
-            } else {
-                startActivityAndCollapseLegacy(overlayIntent)
-            }
+            openIntentAndCollapse(overlayIntent)
             return
         }
 
         if (FloatingVoiceService.isServiceRunning) {
             FloatingVoiceService.stop(this)
             setTileInactive()
-            Toast.makeText(this, "Burbuja de dictado desactivada", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                if (lang == "en") "Floating dictation bubble disabled"
+                else "Burbuja de dictado desactivada",
+                Toast.LENGTH_SHORT
+            ).show()
         } else {
-            FloatingVoiceService.start(this)
-            setTileActive()
-            Toast.makeText(this, "Burbuja de dictado activada sobre la pantalla", Toast.LENGTH_SHORT).show()
+            val started = FloatingVoiceService.start(this, lang)
+            // Only mark tile active when the service is actually running; otherwise
+            // FloatingVoiceService.onCreate() triggers requestRefresh() once foreground starts.
+            if (started && FloatingVoiceService.isServiceRunning) {
+                setTileActive()
+                Toast.makeText(
+                    this,
+                    if (lang == "en") "Floating dictation bubble active"
+                    else "Burbuja de dictado activada sobre la pantalla",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                setTileInactive()
+            }
+        }
+    }
+
+    private fun openIntentAndCollapse(intent: Intent) {
+        val override = launchIntentOverride
+        if (override != null) {
+            override(intent)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val pendingIntent = PendingIntent.getActivity(
+                this,
+                0,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            startActivityAndCollapse(pendingIntent)
+        } else {
+            startActivityAndCollapseLegacy(intent)
         }
     }
 

@@ -30,7 +30,7 @@ Robin es una aplicación Android en Kotlin + Jetpack Compose orientada a **dicta
 | :--- | :--- | :--- | :--- |
 | **Android SpeechRecognizer** | Sistema (Online/Offline según dispositivo) | Sí | Usa `android.speech.SpeechRecognizer` nativo (solo micrófono). |
 | **Vosk** (`com.alphacephei:vosk-android:0.3.47`) | 100% Offline | Sí | Modelos descargables bajo demanda (`vosk-model-small-es-0.42`, `vosk-model-small-en-us-0.15`) con verificación SHA-256 y extracción segura. |
-| **Whisper Local** (`sherpa-onnx` 2.0.1) | 100% Offline | No (archivo completo) | Ejecuta `OfflineRecognizer` ONNX (`sherpa-onnx-whisper-tiny`) con verificación previa de RAM libre. |
+| **Whisper Local** (`sherpa-onnx` 1.13.8) | 100% Offline | No (por tramos de ≤28 s) | Ejecuta `OfflineRecognizer` ONNX (`sherpa-onnx-whisper-tiny`) por tramos cortados en silencio con verificación previa de RAM libre. |
 | **Whisper API** | Cloud / Servidor propio | No (archivo WAV) | Cliente OkHttp + Moshi con `multipart/form-data`, soporte para OpenAI (`whisper-1`) y servidores propios (`faster-whisper` / `whisper.cpp`). Exige `https://` salvo IPs locales/privadas. |
 | **Gemini Cloud** | Cloud | No (archivo WAV) | Transcribe **audio real** mediante `generateContent` con `inline_data` (`audio/wav` en Base64) y header `x-goog-api-key` (nunca en URL). Límite de 14 MB por WAV, timeouts 15 s / 60 s / 120 s. |
 
@@ -38,7 +38,7 @@ Robin es una aplicación Android en Kotlin + Jetpack Compose orientada a **dicta
 | Motor | Modo | Notas de implementación |
 | :--- | :--- | :--- |
 | **Android TextToSpeech** | Sistema | Usa el motor TTS del dispositivo con ajuste de velocidad y tono. |
-| **Piper Neural** (`sherpa-onnx` 2.0.1) | 100% Offline | Voces VITS/Piper descargables según `models_catalog.json` (`es_ES-davefx-medium` — DaveFX y `en_US-amy-medium` — Amy), reproducción por `AudioTrack`, caché LRU de 50 MB y exportación a WAV. |
+| **Piper Neural** (`sherpa-onnx` 1.13.8) | 100% Offline | Voces VITS/Piper descargables según `models_catalog.json` (`es_ES-davefx-medium` — DaveFX y `en_US-amy-medium` — Amy), con `espeak-ng` integrado, reproducción por `AudioTrack`, caché LRU de 50 MB y exportación a WAV. |
 
 ---
 
@@ -47,12 +47,12 @@ Robin es una aplicación Android en Kotlin + Jetpack Compose orientada a **dicta
 ### Requisitos previos
 - **JDK 21** (requerido por Robolectric 4.16.1 para tests con SDK 36)
 - **Android SDK** (`compileSdk 36`, `minSdk 24`, `targetSdk 36`)
-- Dependencia nativa **sherpa-onnx AAR** (`sherpa-onnx-2.0.1.aar`): tanto Gradle (`app/build.gradle.kts`) como GitHub Actions (`.github/workflows/android.yml`) la descargan automáticamente si falta y verifican su **SHA-256** (`a8d09d1d32f3eb8520482c6d3d43fae674681c5b050385967c70a3c2c9bf0ee7`), fallando el build si no coincide. También puedes colocarla manualmente en `app/libs/sherpa-onnx-2.0.1.aar`:
+- Dependencia nativa **sherpa-onnx AAR** (`sherpa-onnx-1.13.8.aar`, fijada en 1.13.8 porque es la última versión con `espeak-ng` integrado — **no subir a 2.x sin sustituir el fonetizador**): tanto Gradle (`app/build.gradle.kts`) como GitHub Actions (`.github/workflows/android.yml`) la descargan automáticamente si falta y verifican su **SHA-256** (`633c24321e06b1fe79feafa03ea16cbc0f8a286641e2da3559bac91bdb13bd96`), fallando el build si no coincide. También puedes colocarla manualmente en `app/libs/sherpa-onnx-1.13.8.aar`:
   ```bash
   mkdir -p app/libs
-  curl -L -o app/libs/sherpa-onnx-2.0.1.aar \
-    https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-2.0.1.aar
-  echo "a8d09d1d32f3eb8520482c6d3d43fae674681c5b050385967c70a3c2c9bf0ee7  app/libs/sherpa-onnx-2.0.1.aar" | sha256sum -c -
+  curl -L -o app/libs/sherpa-onnx-1.13.8.aar \
+    https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-1.13.8.aar
+  echo "633c24321e06b1fe79feafa03ea16cbc0f8a286641e2da3559bac91bdb13bd96  app/libs/sherpa-onnx-1.13.8.aar" | sha256sum -c -
   ```
 
 ### Comandos Gradle

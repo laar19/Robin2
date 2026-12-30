@@ -1,6 +1,5 @@
 package com.robin.app.tts
 
-import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
@@ -9,11 +8,11 @@ import android.media.AudioTrack
 import android.net.Uri
 import android.util.Log
 import androidx.core.content.FileProvider
-import com.k2fsa.sherpa.onnx.GeneratedAudio
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
+import com.robin.app.audio.WavReader
 import com.robin.app.speech.MemoryUtils
 import com.robin.app.speech.ModelDownloadManager
 import kotlinx.coroutines.CancellationException
@@ -30,23 +29,76 @@ import java.security.MessageDigest
 
 /**
  * PiperEngine:
- * Real on-device neural Text-to-Speech powered by sherpa-onnx (VITS/Piper architecture).
+ * Real on-device neural Text-to-Speech powered by sherpa-onnx 1.13.8 (with espeak-ng built in).
  *
  * Requirements fulfilled:
- * - Piper generates PCM; plays with AudioTrack with speed support.
- * - Runs synthesis on Dispatchers.Default and exposes isGenerating state ("Generando...").
+ * - Passes assetManager = null because models live in filesDir with absolute paths.
+ * - Validates model .onnx, tokens.txt, and non-empty espeak-ng-data before native init.
+ * - Treats 0 samples or sampleRate <= 0 as an error without writing empty cache files.
+ * - Chunk-aware WAV parsing via WavReader.
  * - LRU disk cache in cacheDir/piper_cache/ (max 50 MB), key = hash(text + voice + speed).
- * - "Exportar audio" (WAV) and Android Share support via FileProvider.
- * - Memory check before loading models with MemoryUtils.
  */
 class PiperEngine(
     private val context: Context
 ) {
 
+    data class SynthesisResult(
+        val samples: FloatArray,
+        val sampleRate: Int,
+        val saveTo: (File) -> Boolean
+    )
+
     companion object {
         private const val TAG = "PiperEngine"
         private const val MAX_CACHE_SIZE_BYTES = 50L * 1024L * 1024L // 50 MB LRU Limit
+
+        /**
+         * Verifies all required Piper model files exist and are non-empty.
+         */
+        internal fun validateModelFiles(dir: File): Triple<File, File, File> {
+            if (!dir.exists() || !dir.isDirectory) {
+                throw IllegalStateException("Carpeta de modelo Piper inválida: ${dir.absolutePath}")
+            }
+
+            val onnxFile = dir.listFiles()?.firstOrNull { it.isFile && it.name.endsWith(".onnx") }
+                ?: throw IllegalStateException("No se encontró archivo .onnx en ${dir.absolutePath}")
+            if (onnxFile.length() <= 0L) {
+                throw IllegalStateException("Archivo .onnx está vacío: ${onnxFile.absolutePath}")
+            }
+
+            val tokensFile = File(dir, "tokens.txt")
+            if (!tokensFile.exists() || !tokensFile.isFile || tokensFile.length() <= 0L) {
+                throw IllegalStateException("No se encontró tokens.txt válido en ${dir.absolutePath}")
+            }
+
+            val dataDir = File(dir, "espeak-ng-data")
+            if (!dataDir.exists() || !dataDir.isDirectory || !hasNonEmptyFile(dataDir)) {
+                throw IllegalStateException("No se encontró carpeta espeak-ng-data válida en ${dir.absolutePath}")
+            }
+
+            return Triple(onnxFile, tokensFile, dataDir)
+        }
+
+        private fun hasNonEmptyFile(dir: File): Boolean {
+            val entries = dir.listFiles() ?: return false
+            for (entry in entries) {
+                if (entry.isFile && entry.length() > 0L) return true
+                if (entry.isDirectory && hasNonEmptyFile(entry)) return true
+            }
+            return false
+        }
+
+        internal fun validateGeneratedAudio(samples: FloatArray, sampleRate: Int) {
+            if (samples.isEmpty() || sampleRate <= 0) {
+                throw IllegalStateException(
+                    "Piper no generó audio válido (muestras=${samples.size}, sampleRate=$sampleRate)."
+                )
+            }
+        }
     }
+
+    internal var synthesizerOverride: (suspend (text: String, voiceId: String, speed: Float) -> SynthesisResult)? = null
+    internal var audioPlayerOverride: (suspend (samples: FloatArray, sampleRate: Int) -> Unit)? = null
 
     private val mutex = Mutex()
     private var cachedTts: OfflineTts? = null
@@ -66,16 +118,10 @@ class PiperEngine(
     private val _lastGeneratedAudioFile = MutableStateFlow<File?>(null)
     val lastGeneratedAudioFile: StateFlow<File?> = _lastGeneratedAudioFile.asStateFlow()
 
-    /**
-     * Cache directory for Piper synthesized audio files.
-     */
     private val cacheDir: File by lazy {
         File(context.cacheDir, "piper_cache").apply { mkdirs() }
     }
 
-    /**
-     * Determines whether the Piper model for the specified language is installed.
-     */
     fun isAvailable(language: String): Boolean {
         val modelId = getModelIdForLanguage(language)
         return ModelDownloadManager.isModelDownloaded(context, modelId)
@@ -88,9 +134,6 @@ class PiperEngine(
         }
     }
 
-    /**
-     * Resolves the extracted directory for the downloaded Piper model.
-     */
     fun resolveModelDir(modelId: String): File? {
         val baseDir = File(context.filesDir, "speech_models/$modelId")
         if (!baseDir.exists()) return null
@@ -109,7 +152,6 @@ class PiperEngine(
             } catch (_: Exception) {}
         }
 
-        // Direct search for .onnx file
         baseDir.listFiles()?.forEach { file ->
             if (file.isFile && file.name.endsWith(".onnx")) return baseDir
         }
@@ -125,9 +167,6 @@ class PiperEngine(
         return baseDir
     }
 
-    /**
-     * Initializes or retrieves cached OfflineTts for the given voice.
-     */
     private suspend fun getOrCreateTts(voiceId: String): OfflineTts = mutex.withLock {
         val mem = MemoryUtils.checkMemory(context)
         if (mem.isLowMemory) {
@@ -144,17 +183,7 @@ class PiperEngine(
         val dir = resolveModelDir(voiceId)
             ?: throw IllegalStateException("Modelo Piper '$voiceId' no está instalado. Por favor descárgalo en Ajustes.")
 
-        // Find .onnx model
-        val onnxFile = dir.listFiles()?.firstOrNull { it.isFile && it.name.endsWith(".onnx") }
-            ?: throw IllegalStateException("No se encontró archivo .onnx en ${dir.absolutePath}")
-
-        // Find tokens.txt
-        val tokensFile = File(dir, "tokens.txt").takeIf { it.exists() }
-            ?: throw IllegalStateException("No se encontró tokens.txt en ${dir.absolutePath}")
-
-        // Find espeak-ng-data directory
-        val dataDir = File(dir, "espeak-ng-data").takeIf { it.exists() && it.isDirectory }
-            ?: throw IllegalStateException("No se encontró carpeta espeak-ng-data en ${dir.absolutePath}")
+        val (onnxFile, tokensFile, dataDir) = validateModelFiles(dir)
 
         Log.i(TAG, "Inicializando Piper TTS con modelo: ${onnxFile.name}, dataDir: ${dataDir.absolutePath}")
 
@@ -184,15 +213,45 @@ class PiperEngine(
             silenceScale = 0.2f
         )
 
-        val tts = OfflineTts(context.assets, ttsConfig)
+        // MUST pass assetManager = null for absolute filesystem paths under filesDir.
+        // Passing context.assets causes sherpa-onnx to exit(-1) when opening absolute paths as assets.
+        val tts = OfflineTts(assetManager = null, config = ttsConfig)
         cachedTts = tts
         cachedVoiceId = voiceId
         tts
     }
 
-    /**
-     * Synthesizes text with Piper, caching result to LRU disk storage and playing via AudioTrack.
-     */
+    private suspend fun synthesize(text: String, voiceId: String, speed: Float): SynthesisResult {
+        synthesizerOverride?.let { return it(text, voiceId, speed) }
+        val tts = getOrCreateTts(voiceId)
+        val generatedAudio = tts.generate(text, 0, speed.coerceIn(0.5f, 2.0f))
+        return SynthesisResult(
+            samples = generatedAudio.samples,
+            sampleRate = generatedAudio.sampleRate,
+            saveTo = { target -> generatedAudio.save(target.absolutePath) }
+        )
+    }
+
+    private fun persistSynthesisToCache(synthesis: SynthesisResult, tempWav: File, cachedWav: File) {
+        validateGeneratedAudio(synthesis.samples, synthesis.sampleRate)
+        if (tempWav.exists()) tempWav.delete()
+        val saved = synthesis.saveTo(tempWav)
+        if (!saved || !tempWav.exists() || tempWav.length() <= 44L) {
+            tempWav.delete()
+            throw IllegalStateException("No se pudo guardar el audio WAV generado por Piper.")
+        }
+        // Sanity check that the saved file is actually a readable non-empty WAV
+        val header = WavReader.parseWavHeader(tempWav)
+        if (header.sampleRate <= 0 || header.dataSizeBytes <= 0L) {
+            tempWav.delete()
+            throw IllegalStateException("El archivo WAV guardado por Piper está vacío o es inválido.")
+        }
+        if (!tempWav.renameTo(cachedWav)) {
+            tempWav.copyTo(cachedWav, overwrite = true)
+            tempWav.delete()
+        }
+    }
+
     suspend fun speak(
         text: String,
         language: String,
@@ -206,6 +265,7 @@ class PiperEngine(
         val voiceId = getModelIdForLanguage(language)
         val cacheKey = calculateCacheKey(trimmed, voiceId, speechRate)
         val cachedWav = File(cacheDir, "$cacheKey.wav")
+        val tempWav = File(cacheDir, "$cacheKey.part")
 
         stopPlayback()
 
@@ -216,34 +276,31 @@ class PiperEngine(
             val sampleRate: Int
             val samples: FloatArray
 
-            if (cachedWav.exists() && cachedWav.length() > 44L) {
+            val validCache = if (cachedWav.exists() && cachedWav.length() > 44L) {
+                try {
+                    val wavData = WavReader.readWavSamples(cachedWav)
+                    if (wavData.first.isNotEmpty() && wavData.second > 0) wavData else null
+                } catch (_: Exception) {
+                    cachedWav.delete()
+                    null
+                }
+            } else {
+                null
+            }
+
+            if (validCache != null) {
                 Log.d(TAG, "Piper cache hit para clave $cacheKey")
                 cachedWav.setLastModified(System.currentTimeMillis())
                 targetFile = cachedWav
-                // Read WAV to play
-                val wavData = readWavSamples(cachedWav)
-                samples = wavData.first
-                sampleRate = wavData.second
+                samples = validCache.first
+                sampleRate = validCache.second
             } else {
                 Log.d(TAG, "Piper cache miss. Generando audio con sherpa-onnx en Dispatchers.Default...")
-                val tts = getOrCreateTts(voiceId)
-
-                // Synthesize (sid = 0, speed = speechRate)
-                val generatedAudio = tts.generate(trimmed, 0, speechRate.coerceIn(0.5f, 2.0f))
-                samples = generatedAudio.samples
-                sampleRate = generatedAudio.sampleRate
-
-                if (samples.isEmpty()) {
-                    throw IllegalStateException("Piper no generó muestras de audio.")
-                }
-
-                // Save to cache file
-                val tempWav = File(cacheDir, "$cacheKey.part")
-                generatedAudio.save(tempWav.absolutePath)
-                if (tempWav.exists() && tempWav.length() > 44L) {
-                    tempWav.renameTo(cachedWav)
-                }
-
+                val synthesis = synthesize(trimmed, voiceId, speechRate)
+                validateGeneratedAudio(synthesis.samples, synthesis.sampleRate)
+                persistSynthesisToCache(synthesis, tempWav, cachedWav)
+                samples = synthesis.samples
+                sampleRate = synthesis.sampleRate
                 targetFile = cachedWav
                 enforceLruCacheLimit()
             }
@@ -251,15 +308,21 @@ class PiperEngine(
             _lastGeneratedAudioFile.value = targetFile
             _isGenerating.value = false
 
-            // Play generated PCM via AudioTrack
-            playFloatSamples(samples, sampleRate)
+            val player = audioPlayerOverride
+            if (player != null) {
+                player(samples, sampleRate)
+            } else {
+                playFloatSamples(samples, sampleRate)
+            }
 
             Result.success(targetFile)
         } catch (e: CancellationException) {
+            tempWav.delete()
             _isGenerating.value = false
             _isPlaying.value = false
             throw e
         } catch (e: Exception) {
+            tempWav.delete()
             _isGenerating.value = false
             _isPlaying.value = false
             Log.e(TAG, "Error sintetizando con Piper", e)
@@ -267,9 +330,6 @@ class PiperEngine(
         }
     }
 
-    /**
-     * Generates or retrieves the cached WAV without auto-playing.
-     */
     suspend fun generateWav(
         text: String,
         language: String,
@@ -283,41 +343,46 @@ class PiperEngine(
         val voiceId = getModelIdForLanguage(language)
         val cacheKey = calculateCacheKey(trimmed, voiceId, speechRate)
         val cachedWav = File(cacheDir, "$cacheKey.wav")
+        val tempWav = File(cacheDir, "$cacheKey.part")
 
         if (cachedWav.exists() && cachedWav.length() > 44L) {
-            cachedWav.setLastModified(System.currentTimeMillis())
-            _lastGeneratedAudioFile.value = cachedWav
-            return@withContext Result.success(cachedWav)
+            val validHeader = try {
+                val h = WavReader.parseWavHeader(cachedWav)
+                h.sampleRate > 0 && h.dataSizeBytes > 0L
+            } catch (_: Exception) {
+                false
+            }
+            if (validHeader) {
+                cachedWav.setLastModified(System.currentTimeMillis())
+                _lastGeneratedAudioFile.value = cachedWav
+                return@withContext Result.success(cachedWav)
+            } else {
+                cachedWav.delete()
+            }
         }
 
         try {
             _isGenerating.value = true
-            val tts = getOrCreateTts(voiceId)
-            val audio = tts.generate(trimmed, 0, speechRate.coerceIn(0.5f, 2.0f))
-            if (audio.samples.isEmpty()) {
-                throw IllegalStateException("Audio vacío generado por Piper")
-            }
-
-            val temp = File(cacheDir, "$cacheKey.part")
-            audio.save(temp.absolutePath)
-            if (temp.exists() && temp.length() > 44L) {
-                temp.renameTo(cachedWav)
-            }
+            val synthesis = synthesize(trimmed, voiceId, speechRate)
+            validateGeneratedAudio(synthesis.samples, synthesis.sampleRate)
+            persistSynthesisToCache(synthesis, tempWav, cachedWav)
             enforceLruCacheLimit()
 
             _lastGeneratedAudioFile.value = cachedWav
             _isGenerating.value = false
             Result.success(cachedWav)
+        } catch (e: CancellationException) {
+            tempWav.delete()
+            _isGenerating.value = false
+            throw e
         } catch (e: Exception) {
+            tempWav.delete()
             _isGenerating.value = false
             Log.e(TAG, "Error en generateWav", e)
             Result.failure(e)
         }
     }
 
-    /**
-     * Plays normalized float samples via Android AudioTrack.
-     */
     private suspend fun playFloatSamples(samples: FloatArray, sampleRate: Int) = withContext(Dispatchers.IO) {
         stopPlayback()
 
@@ -367,7 +432,6 @@ class PiperEngine(
                 offset += toWrite
             }
 
-            // Wait until remaining samples drain
             Thread.sleep(150)
         } catch (e: Exception) {
             Log.w(TAG, "Error durante reproducción AudioTrack", e)
@@ -398,32 +462,6 @@ class PiperEngine(
         _isPlaying.value = false
     }
 
-    /**
-     * Reads a WAV file and returns FloatArray and sampleRate.
-     */
-    private fun readWavSamples(wavFile: File): Pair<FloatArray, Int> {
-        java.io.FileInputStream(wavFile).use { fis ->
-            val header = ByteArray(44)
-            fis.read(header)
-            val byteBuffer = java.nio.ByteBuffer.wrap(header).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-            val sampleRate = byteBuffer.getInt(24).coerceAtLeast(8000)
-
-            val pcmBytes = fis.readBytes()
-            val shortCount = pcmBytes.size / 2
-            val shortBuffer = java.nio.ByteBuffer.wrap(pcmBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-            val floatSamples = FloatArray(shortCount)
-
-            for (i in 0 until shortCount) {
-                floatSamples[i] = shortBuffer.get(i) / 32768.0f
-            }
-
-            return Pair(floatSamples, sampleRate)
-        }
-    }
-
-    /**
-     * Calculates deterministic cache key: SHA-256 of text + voice + speed.
-     */
     fun calculateCacheKey(text: String, voice: String, speed: Float): String {
         val input = "${voice.lowercase().trim()}_${"%.2f".format(speed)}_${text.trim()}"
         val digest = MessageDigest.getInstance("SHA-256")
@@ -431,9 +469,6 @@ class PiperEngine(
         return hash.joinToString("") { "%02x".format(it) }
     }
 
-    /**
-     * Enforces the 50 MB LRU disk cache limit by removing oldest files.
-     */
     fun enforceLruCacheLimit(maxBytes: Long = MAX_CACHE_SIZE_BYTES) {
         try {
             val files = cacheDir.listFiles()?.filter { it.isFile } ?: return
@@ -441,7 +476,6 @@ class PiperEngine(
 
             if (totalBytes <= maxBytes) return
 
-            // Sort oldest accessed/modified first
             val sorted = files.sortedBy { it.lastModified() }
             for (f in sorted) {
                 val len = f.length()
@@ -456,9 +490,6 @@ class PiperEngine(
         }
     }
 
-    /**
-     * Exports and shares the provided WAV file via Android Intent.
-     */
     fun shareAudio(context: Context, wavFile: File, title: String = "Compartir audio sintetizado") {
         if (!wavFile.exists()) return
 
@@ -480,9 +511,6 @@ class PiperEngine(
         context.startActivity(chooser)
     }
 
-    /**
-     * Releases native Piper TTS resources.
-     */
     fun release() {
         stopPlayback()
         try {

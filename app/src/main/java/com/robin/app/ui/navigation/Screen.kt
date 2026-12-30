@@ -19,6 +19,9 @@ sealed class Screen(val route: String, val titleKey: String, val icon: ImageVect
     object Settings : Screen("settings", "settings_title", Icons.Default.Settings)
 
     companion object {
-        val bottomNavScreens = listOf(Stt, Tts, SystemAccess, History)
+        // Computed property avoids sealed-class static init cycle where referencing
+        // Screen.SystemAccess before Screen captures null in a cached list.
+        val bottomNavScreens: List<Screen>
+            get() = listOf(Stt, Tts, SystemAccess, History)
     }
 }

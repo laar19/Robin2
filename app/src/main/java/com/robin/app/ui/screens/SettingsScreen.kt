@@ -18,6 +18,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.robin.app.MainActivity.RobinTranslations
 import com.robin.app.speech.DownloadStatus
 import com.robin.app.speech.ModelDownloadManager
+import com.robin.app.ui.components.rememberRunAfterOptionalNotificationPermission
 import com.robin.app.ui.components.verticalScrollAndCompactLayout
 import com.robin.app.viewmodel.SettingsViewModel
 
@@ -41,6 +42,7 @@ fun SettingsScreen(
     val modelStatesMap by viewModel.modelStatesMap.collectAsStateWithLifecycle()
     val totalStorageBytes by viewModel.totalModelsStorageBytes.collectAsStateWithLifecycle()
     val totalMb = totalStorageBytes.toDouble() / (1024.0 * 1024.0)
+    val runAfterNotifPermission = rememberRunAfterOptionalNotificationPermission()
 
     Scaffold(
         topBar = {
@@ -313,7 +315,7 @@ fun SettingsScreen(
                                     else -> if (uiLanguage == "en") "Download" else "Descargar"
                                 }
                                 Button(
-                                    onClick = { viewModel.downloadModel(model.id) },
+                                    onClick = { runAfterNotifPermission { viewModel.downloadModel(model.id) } },
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                                 ) {
                                     Text(btnLabel, fontSize = 11.sp)

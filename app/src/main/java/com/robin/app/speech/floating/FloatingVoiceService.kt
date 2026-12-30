@@ -1,5 +1,7 @@
 package com.robin.app.speech.floating
 
+import android.Manifest
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,6 +12,7 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -33,6 +36,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.robin.app.MainActivity
 import com.robin.app.RobinApplication
 import com.robin.app.data.SettingsRepository
@@ -40,10 +44,12 @@ import com.robin.app.data.TranscriptionItem
 import com.robin.app.data.TranscriptionRepository
 import com.robin.app.speech.OnDeviceSpeechRecognizerHelper
 import com.robin.app.speech.accessibility.VoiceAccessibilityService
+import com.robin.app.speech.tile.QuickTileVoiceService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.util.Locale
 import kotlin.math.abs
 
 /**
@@ -66,20 +72,86 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
                 "Campo de contraseña: no se guardó ni se copió"
             }
 
+        internal fun micPermissionRequiredMessage(uiLanguage: String): String =
+            if (uiLanguage == "en") {
+                "Microphone permission is required for the floating widget"
+            } else {
+                "Se requiere permiso de micrófono para la burbuja flotante"
+            }
+
+        internal fun foregroundStartFailedMessage(uiLanguage: String): String =
+            if (uiLanguage == "en") {
+                "Could not start the floating widget right now. Check microphone permission and try again."
+            } else {
+                "No se pudo iniciar la burbuja flotante. Revisa el permiso de micrófono e inténtalo de nuevo."
+            }
+
+        private fun defaultUiLang(): String =
+            if (Locale.getDefault().language == "en") "en" else "es"
+
+        fun hasRecordAudioPermission(context: Context): Boolean =
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+
         @Volatile
         var isServiceRunning: Boolean = false
-            private set
+            internal set
 
-        fun start(context: Context) {
+        @Volatile
+        internal var foregroundServiceStarterOverride: ((Context, Intent) -> Unit)? = null
+
+        @Volatile
+        internal var foregroundStartNotificationOverride: (() -> Unit)? = null
+
+        fun start(context: Context, uiLanguage: String = defaultUiLang()): Boolean {
             if (!Settings.canDrawOverlays(context)) {
                 Log.w(TAG, "Cannot start FloatingVoiceService: Overlay permission not granted")
-                return
+                isServiceRunning = false
+                QuickTileVoiceService.requestRefresh(context)
+                return false
+            }
+            if (!hasRecordAudioPermission(context)) {
+                Log.w(TAG, "Cannot start FloatingVoiceService: RECORD_AUDIO permission not granted")
+                isServiceRunning = false
+                Toast.makeText(context, micPermissionRequiredMessage(uiLanguage), Toast.LENGTH_LONG).show()
+                QuickTileVoiceService.requestRefresh(context)
+                return false
             }
             val intent = Intent(context, FloatingVoiceService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            return try {
+                val override = foregroundServiceStarterOverride
+                if (override != null) {
+                    override(context, intent)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                true
+            } catch (e: SecurityException) {
+                Log.e(TAG, "SecurityException starting FloatingVoiceService", e)
+                isServiceRunning = false
+                Toast.makeText(context, foregroundStartFailedMessage(uiLanguage), Toast.LENGTH_LONG).show()
+                QuickTileVoiceService.requestRefresh(context)
+                false
+            } catch (e: Exception) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                    Log.e(TAG, "ForegroundServiceStartNotAllowedException starting FloatingVoiceService", e)
+                    isServiceRunning = false
+                    Toast.makeText(context, foregroundStartFailedMessage(uiLanguage), Toast.LENGTH_LONG).show()
+                    QuickTileVoiceService.requestRefresh(context)
+                    false
+                } else if (e is IllegalStateException) {
+                    Log.e(TAG, "IllegalStateException starting FloatingVoiceService", e)
+                    isServiceRunning = false
+                    Toast.makeText(context, foregroundStartFailedMessage(uiLanguage), Toast.LENGTH_LONG).show()
+                    QuickTileVoiceService.requestRefresh(context)
+                    false
+                } else {
+                    throw e
+                }
             }
         }
 
@@ -137,11 +209,47 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
 
     override fun onCreate() {
         super.onCreate()
-        isServiceRunning = true
-        speechHelper = OnDeviceSpeechRecognizerHelper(this, this)
+        isServiceRunning = false
+        cachedUiLanguage = defaultUiLang()
+        if (!hasRecordAudioPermission(this)) {
+            Log.w(TAG, "FloatingVoiceService created without RECORD_AUDIO; stopping safely")
+            Toast.makeText(this, micPermissionRequiredMessage(cachedUiLanguage), Toast.LENGTH_LONG).show()
+            QuickTileVoiceService.requestRefresh(this)
+            stopSelf()
+            return
+        }
         refreshUiLanguageAsync()
-        startForegroundNotification()
+        try {
+            val override = foregroundStartNotificationOverride
+            if (override != null) {
+                override()
+            } else {
+                startForegroundNotification()
+            }
+        } catch (e: SecurityException) {
+            Log.e(TAG, "SecurityException calling startForeground in FloatingVoiceService", e)
+            isServiceRunning = false
+            Toast.makeText(this, foregroundStartFailedMessage(cachedUiLanguage), Toast.LENGTH_LONG).show()
+            QuickTileVoiceService.requestRefresh(this)
+            stopSelf()
+            return
+        } catch (e: Exception) {
+            val isNotAllowed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                e is ForegroundServiceStartNotAllowedException
+            if (isNotAllowed || e is IllegalStateException) {
+                Log.e(TAG, "Failed to enter foreground in FloatingVoiceService", e)
+                isServiceRunning = false
+                Toast.makeText(this, foregroundStartFailedMessage(cachedUiLanguage), Toast.LENGTH_LONG).show()
+                QuickTileVoiceService.requestRefresh(this)
+                stopSelf()
+                return
+            }
+            throw e
+        }
+        speechHelper = OnDeviceSpeechRecognizerHelper(this, this)
         setupFloatingWindow()
+        isServiceRunning = true
+        QuickTileVoiceService.requestRefresh(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -529,6 +637,7 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
     override fun onDestroy() {
         super.onDestroy()
         isServiceRunning = false
+        QuickTileVoiceService.requestRefresh(this)
         speechHelper?.destroy()
         speechHelper = null
 

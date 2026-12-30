@@ -12,7 +12,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
@@ -33,6 +37,9 @@ class MainActivity : ComponentActivity() {
     private val historyViewModel: HistoryViewModel by viewModels()
     private val settingsViewModel: SettingsViewModel by viewModels()
 
+    private val pendingOpenScreen = mutableStateOf<String?>(null)
+    private val pendingRequestMic = mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -49,7 +56,15 @@ class MainActivity : ComponentActivity() {
                         sttViewModel = sttViewModel,
                         ttsViewModel = ttsViewModel,
                         historyViewModel = historyViewModel,
-                        settingsViewModel = settingsViewModel
+                        settingsViewModel = settingsViewModel,
+                        initialRouteRequest = pendingOpenScreen.value,
+                        autoRequestMic = pendingRequestMic.value,
+                        onRouteRequestConsumed = {
+                            pendingOpenScreen.value = null
+                        },
+                        onAutoRequestMicConsumed = {
+                            pendingRequestMic.value = false
+                        }
                     )
                 }
             }
@@ -64,6 +79,12 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        intent.getStringExtra(EXTRA_OPEN_SCREEN)?.let { route ->
+            pendingOpenScreen.value = route
+        }
+        if (intent.getBooleanExtra(EXTRA_REQUEST_MIC, false)) {
+            pendingRequestMic.value = true
+        }
         if (intent.action == Intent.ACTION_SEND) {
             val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
             if (uri != null) {
@@ -121,6 +142,9 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        const val EXTRA_OPEN_SCREEN = "extra_open_screen"
+        const val EXTRA_REQUEST_MIC = "extra_request_mic"
+
         @Composable
         fun TextStyleWithSafeSize() = MaterialTheme.typography.bodyMedium
 
@@ -136,13 +160,30 @@ fun RobinAppNavigation(
     sttViewModel: SttViewModel,
     ttsViewModel: TtsViewModel,
     historyViewModel: HistoryViewModel,
-    settingsViewModel: SettingsViewModel
+    settingsViewModel: SettingsViewModel,
+    initialRouteRequest: String? = null,
+    autoRequestMic: Boolean = false,
+    onRouteRequestConsumed: () -> Unit = {},
+    onAutoRequestMicConsumed: () -> Unit = {}
 ) {
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
     val userSettings by settingsViewModel.userSettings.collectAsStateWithLifecycle()
     val uiLanguage = userSettings.uiLanguage
+
+    LaunchedEffect(initialRouteRequest) {
+        if (initialRouteRequest == Screen.SystemAccess.route) {
+            navController.navigate(Screen.SystemAccess.route) {
+                popUpTo(Screen.Stt.route) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+            onRouteRequestConsumed()
+        } else if (initialRouteRequest != null) {
+            onRouteRequestConsumed()
+        }
+    }
 
     val showBottomBar = currentRoute in Screen.bottomNavScreens.map { it.route }
 
@@ -194,7 +235,9 @@ fun RobinAppNavigation(
             composable(Screen.SystemAccess.route) {
                 SystemAccessScreen(
                     settingsViewModel = settingsViewModel,
-                    onNavigateToSettings = { navController.navigate(Screen.Settings.route) }
+                    onNavigateToSettings = { navController.navigate(Screen.Settings.route) },
+                    autoRequestMic = autoRequestMic,
+                    onAutoRequestMicConsumed = onAutoRequestMicConsumed
                 )
             }
             composable(Screen.History.route) {

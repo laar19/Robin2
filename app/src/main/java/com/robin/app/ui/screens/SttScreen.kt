@@ -43,6 +43,7 @@ import com.robin.app.ui.components.CleanPulsatingSoundwaves
 import com.robin.app.ui.components.EngineListItem
 import com.robin.app.ui.components.RobinHeaderSection
 import com.robin.app.ui.components.TextStyleWithSafeSize
+import com.robin.app.ui.components.rememberRunAfterOptionalNotificationPermission
 import com.robin.app.ui.components.verticalScrollAndCompactLayout
 import com.robin.app.viewmodel.SttViewModel
 
@@ -301,8 +302,9 @@ fun SttScreen(
                                 DownloadStatus.DOWNLOADING -> if (uiLanguage == "en") "Downloading..." else "Descargando..."
                                 else -> if (uiLanguage == "en") "Download Vosk ($currentLanguage)" else "Descargar Vosk ($currentLanguage)"
                             }
+                            val runAfterNotifPermission = rememberRunAfterOptionalNotificationPermission()
                             FilledTonalButton(
-                                onClick = { viewModel.downloadModel(voskModelId) },
+                                onClick = { runAfterNotifPermission { viewModel.downloadModel(voskModelId) } },
                                 modifier = Modifier.testTag("download_vosk_button")
                             ) {
                                 Icon(
@@ -333,7 +335,8 @@ fun SttScreen(
                                 DownloadStatus.DOWNLOADING -> if (uiLanguage == "en") "Downloading..." else "Descargando..."
                                 else -> if (uiLanguage == "en") "Download Whisper Tiny" else "Descargar Whisper Tiny"
                             }
-                            FilledTonalButton(onClick = { viewModel.downloadModel("whisper_tiny") }) {
+                            val runAfterNotifPermission = rememberRunAfterOptionalNotificationPermission()
+                            FilledTonalButton(onClick = { runAfterNotifPermission { viewModel.downloadModel("whisper_tiny") } }) {
                                 Icon(
                                     imageVector = if (whisperState == DownloadStatus.WAITING_FOR_WIFI) Icons.Default.WifiOff else Icons.Default.Download,
                                     contentDescription = null,

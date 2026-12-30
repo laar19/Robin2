@@ -1,6 +1,9 @@
 package com.robin.app.speech.ime
 
+import android.Manifest
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
@@ -17,16 +20,20 @@ import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.content.ContextCompat
+import com.robin.app.MainActivity
 import com.robin.app.RobinApplication
 import com.robin.app.data.SettingsRepository
 import com.robin.app.data.TranscriptionItem
 import com.robin.app.data.TranscriptionRepository
 import com.robin.app.speech.OnDeviceSpeechRecognizerHelper
+import com.robin.app.ui.navigation.Screen
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -48,6 +55,16 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
             } else {
                 FIELD_CHANGED_WARNING
             }
+
+        internal fun micPermissionRequiredMessage(uiLanguage: String): String =
+            if (uiLanguage == "en") {
+                "Microphone permission is required to dictate. Open Robin to grant it."
+            } else {
+                "Se requiere permiso de micrófono para dictar. Abre Robin para concederlo."
+            }
+
+        internal fun micPermissionButtonLabel(uiLanguage: String): String =
+            if (uiLanguage == "en") "Open Robin to grant permission" else "Abrir Robin para conceder permiso"
 
         fun isSensitiveEditorInfo(editorInfo: EditorInfo?): Boolean {
             if (editorInfo == null) return false
@@ -92,6 +109,7 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
     // UI elements
     private lateinit var statusText: TextView
     private lateinit var previewText: TextView
+    private lateinit var permissionButton: Button
     private lateinit var micButton: FrameLayout
     private lateinit var micIcon: ImageView
     private lateinit var waveContainer: LinearLayout
@@ -102,6 +120,8 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
     internal var transcriptionRepoOverride: TranscriptionRepository? = null
     internal var editorInfoOverride: (() -> EditorInfo?)? = null
     internal var inputConnectionOverride: (() -> InputConnection?)? = null
+    internal var recordAudioPermissionOverride: (() -> Boolean)? = null
+    internal var openAppIntentOverride: ((Intent) -> Unit)? = null
 
     internal fun getPreviewTextForTest(): String =
         if (::previewText.isInitialized) previewText.text.toString() else ""
@@ -109,8 +129,40 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
     internal fun getStatusTextForTest(): String =
         if (::statusText.isInitialized) statusText.text.toString() else ""
 
+    internal fun isPermissionButtonVisibleForTest(): Boolean =
+        ::permissionButton.isInitialized && permissionButton.visibility == View.VISIBLE
+
+    internal fun clickPermissionButtonForTest() {
+        if (::permissionButton.isInitialized) permissionButton.performClick()
+    }
+
     internal fun setUiLanguageForTest(lang: String) {
         cachedUiLanguage = lang
+    }
+
+    private fun hasRecordAudioPermission(): Boolean =
+        recordAudioPermissionOverride?.invoke()
+            ?: (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED)
+
+    private fun openRobinForMicPermission() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra(MainActivity.EXTRA_OPEN_SCREEN, Screen.SystemAccess.route)
+            putExtra(MainActivity.EXTRA_REQUEST_MIC, true)
+        }
+        val override = openAppIntentOverride
+        if (override != null) {
+            override(intent)
+        } else {
+            try {
+                startActivity(intent)
+            } catch (e: Exception) {
+                Log.e(TAG, "Error opening Robin for microphone permission", e)
+            }
+        }
     }
 
     private fun refreshUiLanguageAsync() {
@@ -267,6 +319,25 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
         previewCard.addView(previewText)
         rootLayout.addView(previewCard)
 
+        permissionButton = Button(this).apply {
+            text = micPermissionButtonLabel(cachedUiLanguage)
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            isAllCaps = false
+            background = createPillDrawable(Color.parseColor("#2563EB"), dpToPx(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins(0, 0, 0, dpToPx(6))
+            }
+            visibility = View.GONE
+            setOnClickListener {
+                openRobinForMicPermission()
+            }
+        }
+        rootLayout.addView(permissionButton)
+
         // Center Area: Audio wave visualizer + Big Mic FAB
         val centerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -411,6 +482,26 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
             speechHelper?.stopListening()
             updateUiListening(false)
         } else {
+            if (!hasRecordAudioPermission()) {
+                refreshUiLanguageAsync()
+                isListening = false
+                val msg = micPermissionRequiredMessage(cachedUiLanguage)
+                if (::statusText.isInitialized) {
+                    statusText.text = msg
+                    statusText.setTextColor(Color.parseColor("#F59E0B"))
+                }
+                if (::previewText.isInitialized) {
+                    previewText.text = msg
+                }
+                if (::permissionButton.isInitialized) {
+                    permissionButton.text = micPermissionButtonLabel(cachedUiLanguage)
+                    permissionButton.visibility = View.VISIBLE
+                }
+                return
+            }
+            if (::permissionButton.isInitialized) {
+                permissionButton.visibility = View.GONE
+            }
             val activeInfo = activeEditorInfo()
             val activeIc = activeInputConnection()
             sessionEditorInfo = activeInfo
@@ -436,6 +527,9 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
+        if (::permissionButton.isInitialized && hasRecordAudioPermission()) {
+            permissionButton.visibility = View.GONE
+        }
         if (!hasActiveSession) return
         if (restarting) {
             val sameField = isSameField(sessionEditorInfo, attribute)

@@ -26,28 +26,29 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      # Pinned to 1.13.8 (last release with espeak-ng). DO NOT upgrade to 2.x without replacing the phonemizer.
       - name: Cache sherpa-onnx AAR
         id: cache-sherpa
         uses: actions/cache@v4
         with:
-          path: app/libs/sherpa-onnx-2.0.1.aar
-          key: sherpa-onnx-aar-2.0.1
+          path: app/libs/sherpa-onnx-1.13.8.aar
+          key: sherpa-onnx-aar-1.13.8
 
       - name: Download sherpa-onnx AAR if missing
         if: steps.cache-sherpa.outputs.cache-hit != 'true'
         run: |
-          if [ ! -f app/libs/sherpa-onnx-2.0.1.aar ]; then
+          if [ ! -f app/libs/sherpa-onnx-1.13.8.aar ]; then
             mkdir -p app/libs
-            curl -L -f -o app/libs/sherpa-onnx-2.0.1.aar \
-              https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-2.0.1.aar
+            curl -L -f -o app/libs/sherpa-onnx-1.13.8.aar \
+              https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-1.13.8.aar
           fi
 
       - name: Verify sherpa-onnx AAR SHA-256
         run: |
-          EXPECTED="a8d09d1d32f3eb8520482c6d3d43fae674681c5b050385967c70a3c2c9bf0ee7"
-          if ! echo "$EXPECTED  app/libs/sherpa-onnx-2.0.1.aar" | sha256sum -c -; then
-            echo "ERROR: SHA-256 mismatch for app/libs/sherpa-onnx-2.0.1.aar" >&2
-            rm -f app/libs/sherpa-onnx-2.0.1.aar
+          EXPECTED="633c24321e06b1fe79feafa03ea16cbc0f8a286641e2da3559bac91bdb13bd96"
+          if ! echo "$EXPECTED  app/libs/sherpa-onnx-1.13.8.aar" | sha256sum -c -; then
+            echo "ERROR: SHA-256 mismatch for app/libs/sherpa-onnx-1.13.8.aar" >&2
+            rm -f app/libs/sherpa-onnx-1.13.8.aar
             exit 1
           fi
 
@@ -108,21 +109,32 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      # Pinned to 1.13.8 (last release with espeak-ng). DO NOT upgrade to 2.x without replacing the phonemizer.
       - name: Restore sherpa-onnx AAR
         if: steps.check_secrets.outputs.has_keystore == 'true'
         id: cache-sherpa-rel
         uses: actions/cache@v4
         with:
-          path: app/libs/sherpa-onnx-2.0.1.aar
-          key: sherpa-onnx-aar-2.0.1
+          path: app/libs/sherpa-onnx-1.13.8.aar
+          key: sherpa-onnx-aar-1.13.8
 
       - name: Download sherpa-onnx AAR if missing
         if: steps.check_secrets.outputs.has_keystore == 'true' && steps.cache-sherpa-rel.outputs.cache-hit != 'true'
         run: |
-          if [ ! -f app/libs/sherpa-onnx-2.0.1.aar ]; then
+          if [ ! -f app/libs/sherpa-onnx-1.13.8.aar ]; then
             mkdir -p app/libs
-            curl -L -f -o app/libs/sherpa-onnx-2.0.1.aar \
-              https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-2.0.1.aar
+            curl -L -f -o app/libs/sherpa-onnx-1.13.8.aar \
+              https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-1.13.8.aar
+          fi
+
+      - name: Verify sherpa-onnx AAR SHA-256
+        if: steps.check_secrets.outputs.has_keystore == 'true'
+        run: |
+          EXPECTED="633c24321e06b1fe79feafa03ea16cbc0f8a286641e2da3559bac91bdb13bd96"
+          if ! echo "$EXPECTED  app/libs/sherpa-onnx-1.13.8.aar" | sha256sum -c -; then
+            echo "ERROR: SHA-256 mismatch for app/libs/sherpa-onnx-1.13.8.aar" >&2
+            rm -f app/libs/sherpa-onnx-1.13.8.aar
+            exit 1
           fi
 
       - name: Set up Gradle & Cache

@@ -6,24 +6,28 @@ import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
+import com.robin.app.audio.WavReader
+import com.robin.app.audio.WhisperAudioChunker
 import com.robin.app.speech.MemoryUtils
 import com.robin.app.speech.ModelDownloadManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
-import java.io.FileInputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 /**
  * WhisperLocalEngine:
- * Full offline, on-device Whisper Speech-to-Text powered by sherpa-onnx.
- * - Non-streaming: performs full-file transcription via transcribe(file, lang).
- * - Checks available device RAM using MemoryUtils before loading models.
- * - Caches OfflineRecognizer and cleans up native resources on release().
+ * Full offline, on-device Whisper Speech-to-Text powered by sherpa-onnx (1.13.8).
+ * - Non-streaming: transcribes audio files in <= 28 s chunks cut at the quietest point
+ *   in the last 5 s of each window, so long dictations and 5-minute imported segments
+ *   are transcribed completely without loading the entire WAV into memory.
+ * - Uses assetManager = null because models live in filesDir with absolute paths.
+ * - Validates every model file exists and is non-empty before constructing native objects.
  */
 class WhisperLocalEngine(
     private val context: Context
@@ -32,6 +36,40 @@ class WhisperLocalEngine(
     companion object {
         private const val TAG = "WhisperLocalEngine"
         const val MODEL_ID = "whisper_tiny"
+
+        /**
+         * Verifies all required Whisper model files exist, are regular files, and are non-empty.
+         */
+        internal fun validateModelFiles(dir: File): Triple<File, File, File> {
+            if (!dir.exists() || !dir.isDirectory) {
+                throw IllegalStateException("Carpeta de modelo Whisper inválida: ${dir.absolutePath}")
+            }
+
+            fun requireNonEmpty(vararg candidates: File, label: String): File {
+                val found = candidates.firstOrNull { it.exists() && it.isFile }
+                    ?: throw IllegalStateException("No se encontró archivo $label en ${dir.absolutePath}")
+                if (found.length() <= 0L) {
+                    throw IllegalStateException("Archivo $label está vacío: ${found.absolutePath}")
+                }
+                return found
+            }
+
+            val encoderFile = requireNonEmpty(
+                File(dir, "tiny-encoder.int8.onnx"),
+                File(dir, "tiny-encoder.onnx"),
+                label = "encoder"
+            )
+            val decoderFile = requireNonEmpty(
+                File(dir, "tiny-decoder.int8.onnx"),
+                File(dir, "tiny-decoder.onnx"),
+                label = "decoder"
+            )
+            val tokensFile = requireNonEmpty(
+                File(dir, "tiny-tokens.txt"),
+                label = "tiny-tokens.txt"
+            )
+            return Triple(encoderFile, decoderFile, tokensFile)
+        }
     }
 
     override val id: String = "whisper_cpp" // Matches UI engine key
@@ -70,7 +108,6 @@ class WhisperLocalEngine(
             } catch (_: Exception) {}
         }
 
-        // Direct search
         if (File(baseDir, "tiny-tokens.txt").exists()) return baseDir
 
         baseDir.listFiles()?.forEach { sub ->
@@ -83,7 +120,6 @@ class WhisperLocalEngine(
     }
 
     private suspend fun getOrCreateRecognizer(lang: String): OfflineRecognizer = mutex.withLock {
-        // Inspect device RAM status
         val mem = MemoryUtils.checkMemory(context)
         if (mem.isLowMemory) {
             Log.w(TAG, "Cargando Whisper con memoria baja: ${mem.availableRamMb} MB libres.")
@@ -99,16 +135,7 @@ class WhisperLocalEngine(
         val dir = resolveModelDir()
             ?: throw IllegalStateException("Modelo Whisper Tiny no está instalado. Por favor descárgalo en Ajustes.")
 
-        val encoderFile = File(dir, "tiny-encoder.int8.onnx").takeIf { it.exists() }
-            ?: File(dir, "tiny-encoder.onnx").takeIf { it.exists() }
-            ?: throw IllegalStateException("No se encontró archivo encoder en ${dir.absolutePath}")
-
-        val decoderFile = File(dir, "tiny-decoder.int8.onnx").takeIf { it.exists() }
-            ?: File(dir, "tiny-decoder.onnx").takeIf { it.exists() }
-            ?: throw IllegalStateException("No se encontró archivo decoder en ${dir.absolutePath}")
-
-        val tokensFile = File(dir, "tiny-tokens.txt").takeIf { it.exists() }
-            ?: throw IllegalStateException("No se encontró archivo tiny-tokens.txt en ${dir.absolutePath}")
+        val (encoderFile, decoderFile, tokensFile) = validateModelFiles(dir)
 
         val whisperLang = when (lang.lowercase()) {
             "en" -> "en"
@@ -142,60 +169,59 @@ class WhisperLocalEngine(
             decodingMethod = "greedy_search"
         )
 
-        val recognizer = OfflineRecognizer(context.assets, recognizerConfig)
+        // MUST pass assetManager = null for absolute filesystem paths under filesDir.
+        // Passing context.assets causes sherpa-onnx to exit(-1) when opening absolute paths as assets.
+        val recognizer = OfflineRecognizer(assetManager = null, config = recognizerConfig)
         cachedRecognizer = recognizer
         cachedLanguage = lang
         recognizer
     }
 
     override suspend fun transcribe(file: File, lang: String): Result<String> = withContext(Dispatchers.IO) {
-        if (!file.exists() || file.length() <= 44L) {
+        if (!file.exists() || file.length() <= 12L) {
             return@withContext Result.failure(IllegalArgumentException("Archivo de audio vacío o inexistente"))
         }
 
         try {
             val recognizer = getOrCreateRecognizer(lang)
+            val coroutineCtx = currentCoroutineContext()
+            val transcriptParts = mutableListOf<String>()
 
-            // Read WAV samples
-            val (samples, sampleRate) = readWavSamples(file)
+            WavReader.openFloatSampleStream(file).use { sampleStream ->
+                val sampleRate = sampleStream.header.sampleRate
+                if (sampleStream.header.dataSizeBytes <= 0L) {
+                    return@withContext Result.failure(IllegalArgumentException("El archivo WAV no contiene muestras de audio"))
+                }
 
-            val stream = recognizer.createStream()
-            stream.acceptWaveform(samples, sampleRate)
-            recognizer.decode(stream)
+                WhisperAudioChunker.forEachChunk(
+                    sampleRate = sampleRate,
+                    maxChunkSeconds = WhisperAudioChunker.MAX_CHUNK_SECONDS,
+                    searchWindowSeconds = WhisperAudioChunker.SILENCE_SEARCH_SECONDS,
+                    readSamples = { buf, off, max -> sampleStream.readMonoSamples(buf, off, max) },
+                    isCancelled = { false }
+                ) { chunkSamples ->
+                    coroutineCtx.ensureActive()
+                    val stream = recognizer.createStream()
+                    try {
+                        stream.acceptWaveform(chunkSamples, sampleRate)
+                        coroutineCtx.ensureActive()
+                        recognizer.decode(stream)
+                        val chunkText = recognizer.getResult(stream).text.trim()
+                        if (chunkText.isNotEmpty()) {
+                            transcriptParts.add(chunkText)
+                        }
+                    } finally {
+                        stream.release()
+                    }
+                }
+            }
 
-            val result = recognizer.getResult(stream)
-            val text = result.text.trim()
-
-            stream.release()
-
-            Result.success(text)
+            Result.success(transcriptParts.joinToString(" "))
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Error transcribiendo con Whisper Local", e)
             Result.failure(e)
-        }
-    }
-
-    /**
-     * Reads 16-bit PCM WAV file and converts samples to normalized FloatArray (-1.0f .. 1.0f).
-     */
-    private fun readWavSamples(wavFile: File): Pair<FloatArray, Int> {
-        FileInputStream(wavFile).use { fis ->
-            val header = ByteArray(44)
-            fis.read(header)
-
-            val byteBuffer = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
-            val sampleRate = byteBuffer.getInt(24).coerceAtLeast(8000)
-
-            val pcmBytes = fis.readBytes()
-            val shortCount = pcmBytes.size / 2
-            val shortBuffer = ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-            val floatSamples = FloatArray(shortCount)
-
-            for (i in 0 until shortCount) {
-                floatSamples[i] = shortBuffer.get(i) / 32768.0f
-            }
-
-            return Pair(floatSamples, sampleRate)
         }
     }
 

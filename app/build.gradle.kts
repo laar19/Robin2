@@ -162,7 +162,11 @@ dependencies {
   implementation(libs.androidx.work.runtime.ktx)
   implementation(libs.vosk.android)
   implementation("net.java.dev.jna:jna:5.13.0@aar")
-  val expectedSherpaSha256 = "a8d09d1d32f3eb8520482c6d3d43fae674681c5b050385967c70a3c2c9bf0ee7"
+  // Pinned to 1.13.8: last release with espeak-ng built in (required by Piper TTS).
+  // DO NOT upgrade to 2.x without replacing the phonemizer (2.x removed espeak-ng and ignores dataDir).
+  val sherpaVersion = "1.13.8"
+  val sherpaFileName = "sherpa-onnx-$sherpaVersion.aar"
+  val expectedSherpaSha256 = "633c24321e06b1fe79feafa03ea16cbc0f8a286641e2da3559bac91bdb13bd96"
   fun sha256Hex(target: java.io.File): String {
     val digest = MessageDigest.getInstance("SHA-256")
     target.inputStream().use { input ->
@@ -176,14 +180,14 @@ dependencies {
     return digest.digest().joinToString("") { "%02x".format(it) }
   }
 
-  val localSherpaAar = file("libs/sherpa-onnx-2.0.1.aar")
-  val buildSherpaAar = layout.buildDirectory.file("sherpa-libs/sherpa-onnx-2.0.1.aar").get().asFile
+  val localSherpaAar = file("libs/$sherpaFileName")
+  val buildSherpaAar = layout.buildDirectory.file("sherpa-libs/$sherpaFileName").get().asFile
   val sherpaAarFile = if (localSherpaAar.exists()) localSherpaAar else buildSherpaAar
   if (!sherpaAarFile.exists()) {
     sherpaAarFile.parentFile.mkdirs()
-    val tmpFile = File(sherpaAarFile.parentFile, "sherpa-onnx-2.0.1.aar.tmp")
+    val tmpFile = File(sherpaAarFile.parentFile, "$sherpaFileName.tmp")
     try {
-      URI("https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-2.0.1.aar")
+      URI("https://github.com/k2-fsa/sherpa-onnx/releases/download/v$sherpaVersion/$sherpaFileName")
         .toURL().openStream().use { input ->
           tmpFile.outputStream().use { output -> input.copyTo(output) }
         }
@@ -191,7 +195,7 @@ dependencies {
       if (!actualSha256.equals(expectedSherpaSha256, ignoreCase = true)) {
         tmpFile.delete()
         throw org.gradle.api.GradleException(
-          "SHA-256 inválido para sherpa-onnx-2.0.1.aar descargado. Esperado: $expectedSherpaSha256, obtenido: $actualSha256."
+          "SHA-256 inválido para $sherpaFileName descargado. Esperado: $expectedSherpaSha256, obtenido: $actualSha256."
         )
       }
       if (!tmpFile.renameTo(sherpaAarFile)) {

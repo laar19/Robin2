@@ -116,6 +116,7 @@ class PrivacyAndDownloadsTest {
         imeService.serviceScope = imeScope
         imeService.settingsRepoOverride = settingsRepo
         imeService.transcriptionRepoOverride = transcriptionRepo
+        imeService.recordAudioPermissionOverride = { true }
         imeService.editorInfoOverride = {
             EditorInfo().apply { inputType = InputType.TYPE_CLASS_TEXT }
         }
@@ -167,6 +168,7 @@ class PrivacyAndDownloadsTest {
         imeService.serviceScope = imeScope
         imeService.settingsRepoOverride = settingsRepo
         imeService.transcriptionRepoOverride = transcriptionRepo
+        imeService.recordAudioPermissionOverride = { true }
         imeService.onCreateInputView()
 
         val passwordInfo = EditorInfo().apply {

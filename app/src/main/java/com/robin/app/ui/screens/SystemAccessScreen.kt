@@ -1,9 +1,13 @@
 package com.robin.app.ui.screens
 
+import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -11,35 +15,85 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.robin.app.speech.accessibility.VoiceAccessibilityService
 import com.robin.app.speech.floating.FloatingVoiceService
 import com.robin.app.ui.components.RobinHeaderSection
+import com.robin.app.ui.components.hasNotificationPermission
 import com.robin.app.ui.components.verticalScrollAndCompactLayout
 import com.robin.app.viewmodel.SettingsViewModel
 
 @Composable
 fun SystemAccessScreen(
     settingsViewModel: SettingsViewModel,
-    onNavigateToSettings: () -> Unit
+    onNavigateToSettings: () -> Unit,
+    autoRequestMic: Boolean = false,
+    onAutoRequestMicConsumed: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val userSettings by settingsViewModel.userSettings.collectAsStateWithLifecycle()
     val uiLanguage = userSettings.uiLanguage
     var showAccessibilityConsentDialog by remember { mutableStateOf(false) }
+    var launchWidgetAfterPermission by remember { mutableStateOf(false) }
+    var askedNotificationsOnce by rememberSaveable { mutableStateOf(false) }
+
+    fun tryLaunchFloatingWidget() {
+        val started = FloatingVoiceService.start(context, uiLanguage)
+        if (started) {
+            Toast.makeText(
+                context,
+                if (uiLanguage == "en") "Widget activated" else "Widget activado",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    val widgetPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
+            FloatingVoiceService.hasRecordAudioPermission(context)
+        val shouldLaunch = launchWidgetAfterPermission
+        launchWidgetAfterPermission = false
+        if (!micGranted) {
+            Toast.makeText(
+                context,
+                FloatingVoiceService.micPermissionRequiredMessage(uiLanguage),
+                Toast.LENGTH_LONG
+            ).show()
+        } else if (shouldLaunch) {
+            tryLaunchFloatingWidget()
+        }
+    }
+
+    LaunchedEffect(autoRequestMic) {
+        if (autoRequestMic) {
+            onAutoRequestMicConsumed()
+            if (!FloatingVoiceService.hasRecordAudioPermission(context)) {
+                launchWidgetAfterPermission = Settings.canDrawOverlays(context)
+                val perms = buildList {
+                    add(Manifest.permission.RECORD_AUDIO)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission(context)) {
+                        add(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }.toTypedArray()
+                widgetPermissionsLauncher.launch(perms)
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -104,12 +158,38 @@ fun SystemAccessScreen(
                 buttonText = if (uiLanguage == "en") "Launch Floating Widget" else "Lanzar Widget Flotante",
                 onClick = {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
-                        Toast.makeText(context, "Requiere permiso para mostrar sobre otras apps", Toast.LENGTH_LONG).show()
-                        val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+                        Toast.makeText(
+                            context,
+                            if (uiLanguage == "en") "Permission to display over other apps is required"
+                            else "Requiere permiso para mostrar sobre otras apps",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:${context.packageName}")
+                        )
                         context.startActivity(intent)
+                    } else if (!FloatingVoiceService.hasRecordAudioPermission(context) ||
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            !askedNotificationsOnce &&
+                            !hasNotificationPermission(context))
+                    ) {
+                        val missingPerms = buildList {
+                            if (!FloatingVoiceService.hasRecordAudioPermission(context)) {
+                                add(Manifest.permission.RECORD_AUDIO)
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                !askedNotificationsOnce &&
+                                !hasNotificationPermission(context)
+                            ) {
+                                askedNotificationsOnce = true
+                                add(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        }.toTypedArray()
+                        launchWidgetAfterPermission = true
+                        widgetPermissionsLauncher.launch(missingPerms)
                     } else {
-                        FloatingVoiceService.start(context)
-                        Toast.makeText(context, "Widget activado", Toast.LENGTH_SHORT).show()
+                        tryLaunchFloatingWidget()
                     }
                 }
             )

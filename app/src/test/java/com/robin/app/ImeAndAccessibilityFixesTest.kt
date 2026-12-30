@@ -163,6 +163,7 @@ class ImeAndAccessibilityFixesTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         ime.serviceScope = scope
         ime.transcriptionRepoOverride = transcriptionRepo
+        ime.recordAudioPermissionOverride = { true }
         ime.editorInfoOverride = editorInfoProvider
         ime.inputConnectionOverride = icProvider
         ime.onCreateInputView()
@@ -520,6 +521,7 @@ class ImeAndAccessibilityFixesTest {
 
     @Test
     fun floatingWidgetShowsPasswordBlockedMessageWithoutClipboardToastOrHistory() = runBlocking {
+        org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
         ShadowSettings.setCanDrawOverlays(true)
         val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.clearPrimaryClip()

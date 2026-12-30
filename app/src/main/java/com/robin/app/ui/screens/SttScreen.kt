@@ -38,9 +38,12 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.robin.app.MainActivity.RobinTranslations
 import com.robin.app.speech.DownloadStatus
+import com.robin.app.speech.ModelDownloadManager
 import com.robin.app.speech.SttStatus
+import com.robin.app.ui.components.BackgroundDownloadNoticeCard
 import com.robin.app.ui.components.CleanPulsatingSoundwaves
 import com.robin.app.ui.components.EngineListItem
+import com.robin.app.ui.components.OnResumeEffect
 import com.robin.app.ui.components.RobinHeaderSection
 import com.robin.app.ui.components.TextStyleWithSafeSize
 import com.robin.app.ui.components.rememberRunAfterOptionalNotificationPermission
@@ -59,6 +62,10 @@ fun SttScreen(
         onDispose {
             viewModel.stopRecordingIfActive()
         }
+    }
+
+    OnResumeEffect {
+        viewModel.refreshModelStates()
     }
 
     val sttStatus by viewModel.sttStatus.collectAsStateWithLifecycle()
@@ -284,7 +291,8 @@ fun SttScreen(
 
                         // Vosk
                         val voskModelId = if (currentLanguage == "en") "vosk_en" else "vosk_es"
-                        val voskState = modelStatesMap[voskModelId]?.status
+                        val voskModelState = modelStatesMap[voskModelId]
+                        val voskState = voskModelState?.status
                         val isVoskInstalled = isVoskDownloaded
                         if (isVoskInstalled) {
                             Button(
@@ -298,8 +306,9 @@ fun SttScreen(
                             }
                         } else {
                             val voskBtnLabel = when (voskState) {
-                                DownloadStatus.WAITING_FOR_WIFI -> if (uiLanguage == "en") "Waiting for Wi-Fi" else "Esperando Wi-Fi"
-                                DownloadStatus.DOWNLOADING -> if (uiLanguage == "en") "Downloading..." else "Descargando..."
+                                DownloadStatus.WAITING_FOR_WIFI,
+                                DownloadStatus.DOWNLOADING,
+                                DownloadStatus.INSTALLING -> ModelDownloadManager.formatDownloadProgressLabel(voskModelState, uiLanguage)
                                 else -> if (uiLanguage == "en") "Download Vosk ($currentLanguage)" else "Descargar Vosk ($currentLanguage)"
                             }
                             val runAfterNotifPermission = rememberRunAfterOptionalNotificationPermission()
@@ -318,7 +327,8 @@ fun SttScreen(
                         }
 
                         // Whisper Local
-                        val whisperState = modelStatesMap["whisper_tiny"]?.status
+                        val whisperModelState = modelStatesMap["whisper_tiny"]
+                        val whisperState = whisperModelState?.status
                         if (isWhisperDownloaded) {
                             Button(
                                 onClick = { viewModel.setChosenEngine("whisper_cpp") },
@@ -331,8 +341,9 @@ fun SttScreen(
                             }
                         } else {
                             val whisperBtnLabel = when (whisperState) {
-                                DownloadStatus.WAITING_FOR_WIFI -> if (uiLanguage == "en") "Waiting for Wi-Fi" else "Esperando Wi-Fi"
-                                DownloadStatus.DOWNLOADING -> if (uiLanguage == "en") "Downloading..." else "Descargando..."
+                                DownloadStatus.WAITING_FOR_WIFI,
+                                DownloadStatus.DOWNLOADING,
+                                DownloadStatus.INSTALLING -> ModelDownloadManager.formatDownloadProgressLabel(whisperModelState, uiLanguage)
                                 else -> if (uiLanguage == "en") "Download Whisper Tiny" else "Descargar Whisper Tiny"
                             }
                             val runAfterNotifPermission = rememberRunAfterOptionalNotificationPermission()
@@ -367,6 +378,14 @@ fun SttScreen(
                         ) {
                             Text("Gemini Cloud", style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold))
                         }
+                    }
+
+                    val hasActiveSttDownload = listOf("vosk_es", "vosk_en", "whisper_tiny").any {
+                        ModelDownloadManager.isActiveDownloadOrInstall(modelStatesMap[it])
+                    }
+                    if (hasActiveSttDownload) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        BackgroundDownloadNoticeCard(uiLanguage = uiLanguage)
                     }
                 }
             }
@@ -405,7 +424,11 @@ fun SttScreen(
                 ) {
                     Icon(
                         imageVector = if (isListening) Icons.Default.Stop else Icons.Default.Mic,
-                        contentDescription = "Grabar",
+                        contentDescription = if (isListening) {
+                            if (uiLanguage == "en") "Stop" else "Detener"
+                        } else {
+                            if (uiLanguage == "en") "Record" else "Grabar"
+                        },
                         tint = Color.White,
                         modifier = Modifier.size(38.dp)
                     )
@@ -538,7 +561,11 @@ fun SttScreen(
                         onClick = {
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             clipboard.setPrimaryClip(ClipData.newPlainText("Robin Transcript", liveTranscript))
-                            Toast.makeText(context, "Copiado", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                context,
+                                if (uiLanguage == "en") "Copied" else "Copiado",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         },
                         modifier = Modifier
                             .weight(1f)
@@ -547,7 +574,7 @@ fun SttScreen(
                     ) {
                         Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Copiar", style = TextStyleWithSafeSize().copy(fontWeight = FontWeight.Bold))
+                        Text(if (uiLanguage == "en") "Copy" else "Copiar", style = TextStyleWithSafeSize().copy(fontWeight = FontWeight.Bold))
                     }
                 }
             }
@@ -569,7 +596,12 @@ fun formatSttStatusLabel(status: SttStatus, detail: String?, uiLanguage: String)
         } else {
             if (isEn) "Transcribing..." else "Transcribiendo..."
         }
-        SttStatus.DOWNLOADING -> if (isEn) "Downloading..." else "Descargando..."
+        SttStatus.DOWNLOADING -> if (detail != null) {
+            if (isEn) "Downloading... $detail%" else "Descargando... $detail %"
+        } else {
+            if (isEn) "Downloading..." else "Descargando..."
+        }
+        SttStatus.INSTALLING -> if (isEn) "Installing..." else "Instalando..."
         SttStatus.WAITING_FOR_WIFI -> if (isEn) "Waiting for Wi-Fi" else "Esperando Wi-Fi"
         SttStatus.DECODING -> if (detail != null) {
             if (isEn) "Decoding ($detail)..." else "Decodificando ($detail)..."

@@ -13,20 +13,32 @@ import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.robin.app.R
+import com.robin.app.RobinApplication
+import com.robin.app.speech.engines.WhisperLocalEngine
+import com.robin.app.tts.PiperEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
-import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
-import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
-import java.io.BufferedInputStream
+import kotlin.coroutines.coroutineContext
 
 class ModelDownloadWorker(
     private val context: Context,
@@ -43,25 +55,80 @@ class ModelDownloadWorker(
         const val KEY_DOWNLOADED_BYTES = "downloaded_bytes"
         const val KEY_TOTAL_BYTES = "total_bytes"
         const val KEY_ERROR = "error"
+        const val KEY_PHASE = "phase"
 
-        fun calculateSha256(file: File): String {
+        const val PHASE_DOWNLOADING = "downloading"
+        const val PHASE_INSTALLING = "installing"
+
+        private const val EXTRACT_TMP_PREFIX = "extract_tmp_"
+        private const val BACKUP_TMP_PREFIX = "old_backup_"
+        private const val MARKER_FILENAME = "installed.json"
+        private const val MARKER_TMP_FILENAME = "installed.json.tmp"
+        private const val SWAP_SUFFIX = ".robin_swap"
+
+        private val modelLocks = ConcurrentHashMap<String, Mutex>()
+
+        internal fun lockForModel(modelId: String): Mutex {
+            return modelLocks.computeIfAbsent(modelId) { Mutex() }
+        }
+
+        internal fun copyStreamWithCancellation(
+            input: InputStream,
+            output: OutputStream,
+            bufferSize: Int = 32768,
+            isCancelled: () -> Boolean = { false },
+            onBytesCopied: ((Long) -> Unit)? = null
+        ): Long {
+            val buffer = ByteArray(bufferSize)
+            var totalCopied = 0L
+            while (true) {
+                if (isCancelled()) {
+                    throw CancellationException("Model download/install operation cancelled")
+                }
+                val bytesRead = input.read(buffer)
+                if (bytesRead == -1) break
+                if (isCancelled()) {
+                    throw CancellationException("Model download/install operation cancelled")
+                }
+                output.write(buffer, 0, bytesRead)
+                totalCopied += bytesRead
+                onBytesCopied?.invoke(totalCopied)
+            }
+            return totalCopied
+        }
+
+        fun calculateSha256(
+            file: File,
+            isCancelled: () -> Boolean = { false }
+        ): String {
             val digest = MessageDigest.getInstance("SHA-256")
             FileInputStream(file).use { fis ->
                 val buffer = ByteArray(65536)
-                var n: Int
-                while (fis.read(buffer).also { n = it } != -1) {
+                while (true) {
+                    if (isCancelled()) {
+                        throw CancellationException("SHA-256 verification cancelled")
+                    }
+                    val n = fis.read(buffer)
+                    if (n == -1) break
                     digest.update(buffer, 0, n)
                 }
             }
             return digest.digest().joinToString("") { "%02x".format(it) }
         }
 
-        fun unzipSafely(zipFile: File, destinationDir: File): String? {
+        fun unzipSafely(
+            zipFile: File,
+            destinationDir: File,
+            isCancelled: () -> Boolean = { false }
+        ): String? {
             val canonicalDestDirPath = destinationDir.canonicalPath
             var rootDirName: String? = null
             ZipInputStream(FileInputStream(zipFile)).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
+                    if (isCancelled()) {
+                        throw CancellationException("ZIP extraction cancelled")
+                    }
                     val entryName = entry.name
                     val entryFile = File(destinationDir, entryName)
                     val canonicalEntryPath = entryFile.canonicalPath
@@ -86,7 +153,7 @@ class ModelDownloadWorker(
                     } else {
                         entryFile.parentFile?.mkdirs()
                         FileOutputStream(entryFile).use { fos ->
-                            zis.copyTo(fos)
+                            copyStreamWithCancellation(zis, fos, isCancelled = isCancelled)
                         }
                     }
                     zis.closeEntry()
@@ -95,6 +162,325 @@ class ModelDownloadWorker(
             }
             return rootDirName
         }
+
+        internal fun untarBz2Safely(
+            tarBz2File: File,
+            destinationDir: File,
+            isCancelled: () -> Boolean = { false }
+        ): String? {
+            val canonicalDestDirPath = destinationDir.canonicalPath
+            var rootDirName: String? = null
+            FileInputStream(tarBz2File).use { fis ->
+                BZip2CompressorInputStream(BufferedInputStream(fis)).use { bzIn ->
+                    TarArchiveInputStream(bzIn).use { tarIn ->
+                        var entry = tarIn.nextTarEntry
+                        while (entry != null) {
+                            if (isCancelled()) {
+                                throw CancellationException("tar.bz2 extraction cancelled")
+                            }
+                            val entryName = entry.name
+                            val entryFile = File(destinationDir, entryName)
+                            val canonicalEntryPath = entryFile.canonicalPath
+
+                            // Zip slip vulnerability protection
+                            if (!canonicalEntryPath.startsWith(canonicalDestDirPath + File.separator) &&
+                                canonicalEntryPath != canonicalDestDirPath
+                            ) {
+                                throw SecurityException("Entrada tar.bz2 maliciosa detectada (zip-slip): $entryName")
+                            }
+
+                            if (entryName.contains("..")) {
+                                throw SecurityException("Ruta relativa prohibida en entrada tar.bz2: $entryName")
+                            }
+
+                            if (rootDirName == null && entry.isDirectory) {
+                                rootDirName = entryName.trimEnd('/')
+                            } else if (rootDirName == null && entryName.contains("/")) {
+                                rootDirName = entryName.substringBefore("/")
+                            }
+
+                            if (entry.isDirectory) {
+                                entryFile.mkdirs()
+                            } else {
+                                entryFile.parentFile?.mkdirs()
+                                FileOutputStream(entryFile).use { fos ->
+                                    copyStreamWithCancellation(tarIn, fos, isCancelled = isCancelled)
+                                }
+                            }
+                            entry = tarIn.nextTarEntry
+                        }
+                    }
+                }
+            }
+            return rootDirName
+        }
+
+        internal fun validateExtractedModel(modelId: String, modelDir: File) {
+            when (modelId) {
+                ModelDownloadManager.WHISPER_TINY -> {
+                    WhisperLocalEngine.validateModelFiles(modelDir)
+                }
+                ModelDownloadManager.PIPER_ES, ModelDownloadManager.PIPER_EN -> {
+                    PiperEngine.validateModelFiles(modelDir)
+                }
+                ModelDownloadManager.VOSK, ModelDownloadManager.VOSK_EN -> {
+                    val amDir = File(modelDir, "am")
+                    val confDir = File(modelDir, "conf")
+                    val hasValidAm = amDir.exists() && amDir.isDirectory && hasNonEmptyFile(amDir)
+                    val hasValidConf = confDir.exists() && confDir.isDirectory && hasNonEmptyFile(confDir)
+                    if (!hasValidAm && !hasValidConf) {
+                        throw IllegalStateException(
+                            "Modelo Vosk incompleto en ${modelDir.absolutePath}: faltan archivos válidos en am/ o conf/"
+                        )
+                    }
+                }
+                else -> {
+                    if (!modelDir.exists() || !hasNonEmptyFile(modelDir)) {
+                        throw IllegalStateException(
+                            "Carpeta de modelo vacía tras la descompresión: ${modelDir.absolutePath}"
+                        )
+                    }
+                }
+            }
+        }
+
+        private fun hasNonEmptyFile(dir: File): Boolean {
+            val entries = dir.listFiles() ?: return false
+            for (entry in entries) {
+                if (entry.isFile && entry.length() > 0L) return true
+                if (entry.isDirectory && hasNonEmptyFile(entry)) return true
+            }
+            return false
+        }
+
+        internal fun cleanupStaleTempArtifacts(destDir: File) {
+            val children = destDir.listFiles() ?: return
+            for (child in children) {
+                val name = child.name
+                if (name.startsWith(EXTRACT_TMP_PREFIX) ||
+                    name.startsWith(BACKUP_TMP_PREFIX) ||
+                    name == MARKER_TMP_FILENAME ||
+                    name.endsWith(SWAP_SUFFIX)
+                ) {
+                    try {
+                        child.deleteRecursively()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+
+        internal fun writeMarkerAtomically(destDir: File, markerJson: JSONObject) {
+            val tmpFile = File(destDir, MARKER_TMP_FILENAME)
+            val targetFile = File(destDir, MARKER_FILENAME)
+            try {
+                FileOutputStream(tmpFile).use { fos ->
+                    fos.write(markerJson.toString(2).toByteArray(Charsets.UTF_8))
+                    fos.flush()
+                    try {
+                        fos.fd.sync()
+                    } catch (_: Exception) {
+                    }
+                }
+                if (!tmpFile.renameTo(targetFile)) {
+                    if (targetFile.exists()) {
+                        targetFile.delete()
+                    }
+                    if (!tmpFile.renameTo(targetFile)) {
+                        tmpFile.copyTo(targetFile, overwrite = true)
+                        tmpFile.delete()
+                    }
+                }
+            } catch (e: Exception) {
+                tmpFile.delete()
+                throw e
+            }
+        }
+
+        private fun moveDirectoryReplacing(sourceDir: File, targetDir: File) {
+            var backupDir: File? = null
+            try {
+                if (targetDir.exists()) {
+                    val candidateBackup = File(targetDir.parentFile, "$BACKUP_TMP_PREFIX${System.nanoTime()}")
+                    if (targetDir.renameTo(candidateBackup)) {
+                        backupDir = candidateBackup
+                    } else {
+                        targetDir.deleteRecursively()
+                    }
+                }
+                if (!sourceDir.renameTo(targetDir)) {
+                    sourceDir.copyRecursively(targetDir, overwrite = true)
+                    sourceDir.deleteRecursively()
+                }
+                backupDir?.deleteRecursively()
+            } catch (e: Exception) {
+                // Restore previous valid directory if commit failed mid-way
+                if (!targetDir.exists() && backupDir != null && backupDir.exists()) {
+                    backupDir.renameTo(targetDir)
+                }
+                throw e
+            }
+        }
+
+        private fun moveFileReplacing(sourceFile: File, targetFile: File) {
+            val swapFile = File(targetFile.parentFile, "${targetFile.name}$SWAP_SUFFIX")
+            try {
+                if (targetFile.exists()) {
+                    if (sourceFile.renameTo(swapFile)) {
+                        targetFile.delete()
+                        if (!swapFile.renameTo(targetFile)) {
+                            swapFile.copyTo(targetFile, overwrite = true)
+                            swapFile.delete()
+                        }
+                        return
+                    }
+                } else if (sourceFile.renameTo(targetFile)) {
+                    return
+                }
+                sourceFile.copyTo(swapFile, overwrite = true)
+                if (targetFile.exists()) {
+                    targetFile.delete()
+                }
+                if (!swapFile.renameTo(targetFile)) {
+                    swapFile.copyTo(targetFile, overwrite = true)
+                    swapFile.delete()
+                }
+                sourceFile.delete()
+            } catch (e: Exception) {
+                swapFile.delete()
+                throw e
+            }
+        }
+
+        internal fun commitStagedDirectory(stagedRoot: File, destDir: File, extractedDirName: String?) {
+            val candidateSubdir = if (!extractedDirName.isNullOrBlank()) {
+                File(stagedRoot, extractedDirName)
+            } else {
+                null
+            }
+
+            if (candidateSubdir != null && candidateSubdir.exists() && candidateSubdir.isDirectory) {
+                val targetSubdir = File(destDir, extractedDirName!!)
+                moveDirectoryReplacing(candidateSubdir, targetSubdir)
+            } else {
+                val children = stagedRoot.listFiles().orEmpty()
+                for (child in children) {
+                    val target = File(destDir, child.name)
+                    if (child.isDirectory) {
+                        moveDirectoryReplacing(child, target)
+                    } else {
+                        moveFileReplacing(child, target)
+                    }
+                }
+            }
+        }
+
+        /**
+         * Verifies SHA-256, extracts into a temp directory inside destDir, validates required files,
+         * commits them atomically into destDir, writes installed.json atomically, and only then
+         * deletes the .part archive. Protected by the per-model mutex.
+         */
+        internal suspend fun installFromArchiveLocked(
+            model: SpeechModel,
+            partFile: File,
+            destDir: File,
+            isAlreadyInstalled: () -> Boolean,
+            isCancelled: () -> Boolean = { false },
+            onShaMismatch: (() -> Unit)? = null,
+            onPhaseInstalling: (suspend () -> Unit)? = null
+        ): Boolean {
+            return lockForModel(model.id).withLock {
+                if (isAlreadyInstalled()) {
+                    Log.i(TAG, "Modelo ${model.id} ya instalado al obtener cerrojo. Omitiendo instalación.")
+                    return@withLock true
+                }
+
+                if (!destDir.exists()) {
+                    destDir.mkdirs()
+                }
+                cleanupStaleTempArtifacts(destDir)
+                onPhaseInstalling?.invoke()
+
+                val computedSha256 = calculateSha256(partFile, isCancelled = isCancelled)
+                if (!computedSha256.equals(model.sha256, ignoreCase = true)) {
+                    Log.e(TAG, "SHA-256 mismatch! Esperado: ${model.sha256}, Calculado: $computedSha256")
+                    partFile.delete()
+                    onShaMismatch?.invoke()
+                    return@withLock false
+                }
+
+                val stagedDir = File(destDir, "$EXTRACT_TMP_PREFIX${System.nanoTime()}")
+                if (!stagedDir.mkdirs() && !stagedDir.isDirectory) {
+                    throw IllegalStateException("No se pudo crear carpeta temporal: ${stagedDir.absolutePath}")
+                }
+
+                try {
+                    val extractedDir: String? = when {
+                        model.type.equals("zip", ignoreCase = true) -> {
+                            unzipSafely(partFile, stagedDir, isCancelled = isCancelled)
+                        }
+                        model.type.equals("tar.bz2", ignoreCase = true) ||
+                            model.url.endsWith(".tar.bz2", ignoreCase = true) -> {
+                            untarBz2Safely(partFile, stagedDir, isCancelled = isCancelled)
+                        }
+                        else -> {
+                            val stagedSingle = File(stagedDir, "${model.id}.model")
+                            FileInputStream(partFile).use { input ->
+                                FileOutputStream(stagedSingle).use { output ->
+                                    copyStreamWithCancellation(input, output, isCancelled = isCancelled)
+                                }
+                            }
+                            null
+                        }
+                    }
+
+                    if (isCancelled()) {
+                        throw CancellationException("Installation cancelled after extraction")
+                    }
+
+                    val validationRoot = if (!extractedDir.isNullOrBlank()) {
+                        val sub = File(stagedDir, extractedDir)
+                        if (sub.exists() && sub.isDirectory) sub else stagedDir
+                    } else {
+                        stagedDir.listFiles()?.singleOrNull { it.isDirectory } ?: stagedDir
+                    }
+
+                    validateExtractedModel(model.id, validationRoot)
+
+                    if (isCancelled()) {
+                        throw CancellationException("Installation cancelled before commit")
+                    }
+
+                    commitStagedDirectory(stagedDir, destDir, extractedDir)
+
+                    val markerJson = JSONObject().apply {
+                        put("id", model.id)
+                        put("name", model.name)
+                        put("category", model.category)
+                        put("sha256", computedSha256)
+                        put("sizeBytes", model.sizeBytes)
+                        put("installedAt", System.currentTimeMillis())
+                        put("type", model.type)
+                        if (!extractedDir.isNullOrBlank()) {
+                            put("extractedDir", extractedDir)
+                        }
+                    }
+                    writeMarkerAtomically(destDir, markerJson)
+
+                    // Delete .part only after installed.json is atomically committed.
+                    partFile.delete()
+                    Log.i(TAG, "Modelo ${model.id} instalado satisfactoriamente con marcador installed.json")
+                    true
+                } finally {
+                    try {
+                        if (stagedDir.exists()) {
+                            stagedDir.deleteRecursively()
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
     }
 
     private val httpClient = OkHttpClient.Builder()
@@ -102,240 +488,327 @@ class ModelDownloadWorker(
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
+    private suspend fun isEnglishUi(): Boolean {
+        return try {
+            val repo = (context.applicationContext as? RobinApplication)?.container?.settingsRepository
+            repo?.userSettingsFlow?.first()?.uiLanguage.equals("en", ignoreCase = true)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val modelId = inputData.getString(KEY_MODEL_ID)
-            ?: return@withContext Result.failure(workDataOf(KEY_ERROR to "ID de modelo no proporcionado"))
+            ?: return@withContext Result.failure(workDataOf(KEY_ERROR to "Model ID not provided"))
 
+        val isEn = isEnglishUi()
         val catalog = ModelDownloadManager.loadCatalog(context)
         val model = catalog.firstOrNull { it.id == modelId }
-            ?: return@withContext Result.failure(workDataOf(KEY_ERROR to "Modelo '$modelId' no encontrado en el catálogo"))
+            ?: return@withContext Result.failure(
+                workDataOf(
+                    KEY_ERROR to if (isEn) "Model '$modelId' not found in catalog"
+                    else "Modelo '$modelId' no encontrado en el catálogo"
+                )
+            )
 
         if (!model.available || model.url.isBlank()) {
-            return@withContext Result.failure(workDataOf(KEY_ERROR to "El modelo '${model.name}' no está disponible para descarga todavía"))
+            return@withContext Result.failure(
+                workDataOf(
+                    KEY_ERROR to if (isEn) "Model '${model.name}' is not available for download yet"
+                    else "El modelo '${model.name}' no está disponible para descarga todavía"
+                )
+            )
         }
 
-        // 1. Storage check: StatFs >= 2x model size
-        val destDir = File(context.filesDir, "speech_models/${model.id}")
-        if (!destDir.exists()) {
-            destDir.mkdirs()
-        }
-
-        val statFs = StatFs(context.filesDir.absolutePath)
-        val availableBytes = statFs.availableBlocksLong * statFs.blockSizeLong
-        val requiredBytes = model.sizeBytes * 2
-        if (availableBytes < requiredBytes) {
-            val reqMb = requiredBytes / (1024 * 1024)
-            val availMb = availableBytes / (1024 * 1024)
-            val errorMsg = "Espacio insuficiente en disco: ${availMb}MB disponibles, se requieren al menos ${reqMb}MB (2x tamaño del modelo)."
-            Log.e(TAG, errorMsg)
-            return@withContext Result.failure(workDataOf(KEY_ERROR to errorMsg))
-        }
-
-        // 2. Foreground Worker Notification setup
-        createNotificationChannel()
+        val isCancelled: () -> Boolean = { isStopped || !coroutineContext.isActive }
         val notifId = NOTIFICATION_ID_BASE + Math.abs(model.id.hashCode() % 1000)
-        try {
-            setForeground(createForegroundInfo(notifId, model.name, 0))
-        } catch (e: Exception) {
-            Log.w(TAG, "No se pudo establecer ForegroundInfo: ${e.message}")
-        }
-
-        val partFile = File(destDir, "${model.id}.download.part")
-        val existingBytes = if (partFile.exists()) partFile.length() else 0L
-
-        // 3. Prepare HTTP Request with Range support for resumption
-        val requestBuilder = Request.Builder().url(model.url)
-        val isResuming = existingBytes in 1 until model.sizeBytes
-        if (isResuming) {
-            requestBuilder.header("Range", "bytes=$existingBytes-")
-            Log.d(TAG, "Reanudando descarga de ${model.id} desde byte $existingBytes")
-        } else if (existingBytes >= model.sizeBytes) {
-            // Already has full size downloaded, check if checksum matches directly or re-download
-            Log.d(TAG, "Archivo .part ya tiene tamaño completo (${partFile.length()})")
-        }
 
         try {
-            var needDownload = true
-            if (existingBytes == model.sizeBytes) {
-                val existingSha = calculateSha256(partFile)
-                if (existingSha.equals(model.sha256, ignoreCase = true)) {
-                    Log.i(TAG, "Archivo .part existente ya completado con SHA-256 válido. Omitiendo descarga de red.")
-                    needDownload = false
-                } else {
-                    Log.w(TAG, "Archivo .part de tamaño completo pero SHA-256 corrupto. Reiniciando descarga.")
+            // Re-check before doing any heavy work or claiming the network.
+            if (ModelDownloadManager.isModelDownloaded(context, modelId)) {
+                Log.i(TAG, "Modelo $modelId ya está instalado.")
+                return@withContext Result.success()
+            }
+
+            // Lock per model in-process so two workers can never write the same files simultaneously.
+            lockForModel(modelId).withLock {
+                if (ModelDownloadManager.isModelDownloaded(context, modelId)) {
+                    Log.i(TAG, "Modelo $modelId ya está instalado tras obtener cerrojo.")
+                    return@withLock Result.success()
+                }
+
+                // 1. Storage check: StatFs >= 2x model size
+                val destDir = ModelDownloadManager.getModelDirectory(context, model.id)
+                if (!destDir.exists()) {
+                    destDir.mkdirs()
+                }
+                cleanupStaleTempArtifacts(destDir)
+
+                val statFs = StatFs(context.filesDir.absolutePath)
+                val availableBytes = statFs.availableBlocksLong * statFs.blockSizeLong
+                val requiredBytes = model.sizeBytes * 2
+                if (availableBytes < requiredBytes) {
+                    val reqMb = requiredBytes / (1024 * 1024)
+                    val availMb = availableBytes / (1024 * 1024)
+                    val errorMsg = if (isEn) {
+                        "Insufficient disk space: ${availMb}MB available, at least ${reqMb}MB required (2x model size)."
+                    } else {
+                        "Espacio insuficiente en disco: ${availMb}MB disponibles, se requieren al menos ${reqMb}MB (2x tamaño del modelo)."
+                    }
+                    Log.e(TAG, errorMsg)
+                    return@withLock Result.failure(workDataOf(KEY_ERROR to errorMsg))
+                }
+
+                // 2. Foreground Worker Notification setup
+                createNotificationChannel(isEn)
+                try {
+                    setForeground(createForegroundInfo(notifId, model.name, 0, isInstalling = false, isEn = isEn))
+                } catch (e: Exception) {
+                    Log.w(TAG, "No se pudo establecer ForegroundInfo: ${e.message}")
+                }
+
+                val partFile = File(destDir, "${model.id}.download.part")
+                val existingBytes = if (partFile.exists()) partFile.length() else 0L
+
+                // 3. Prepare HTTP Request with Range support for resumption
+                val requestBuilder = Request.Builder().url(model.url)
+                val isResuming = existingBytes in 1 until model.sizeBytes
+                if (isResuming) {
+                    requestBuilder.header("Range", "bytes=$existingBytes-")
+                    Log.d(TAG, "Reanudando descarga de ${model.id} desde byte $existingBytes")
+                } else if (existingBytes >= model.sizeBytes) {
+                    Log.d(TAG, "Archivo .part ya tiene tamaño completo (${partFile.length()})")
+                }
+
+                var needDownload = true
+                if (existingBytes == model.sizeBytes) {
+                    val existingSha = calculateSha256(partFile, isCancelled = isCancelled)
+                    if (existingSha.equals(model.sha256, ignoreCase = true)) {
+                        Log.i(TAG, "Archivo .part existente ya completado con SHA-256 válido. Omitiendo descarga de red.")
+                        needDownload = false
+                    } else {
+                        Log.w(TAG, "Archivo .part de tamaño completo pero SHA-256 corrupto. Reiniciando descarga.")
+                        partFile.delete()
+                    }
+                } else if (existingBytes > model.sizeBytes) {
+                    Log.w(TAG, "Archivo .part mayor al tamaño esperado ($existingBytes > ${model.sizeBytes}). Reiniciando.")
                     partFile.delete()
                 }
-            } else if (existingBytes > model.sizeBytes) {
-                Log.w(TAG, "Archivo .part mayor al tamaño esperado ($existingBytes > ${model.sizeBytes}). Reiniciando.")
-                partFile.delete()
-            }
 
-            if (needDownload) {
-                val call = httpClient.newCall(requestBuilder.build())
-                call.execute().use { response ->
-                    val responseCode = response.code
-                    val isPartial = responseCode == 206
-                    val isSuccess = responseCode == 200 || isPartial
+                if (needDownload) {
+                    setProgress(
+                        workDataOf(
+                            KEY_PHASE to PHASE_DOWNLOADING,
+                            KEY_PROGRESS to if (isResuming && model.sizeBytes > 0) {
+                                (existingBytes.toFloat() / model.sizeBytes.toFloat()).coerceIn(0f, 1f)
+                            } else 0f,
+                            KEY_DOWNLOADED_BYTES to if (isResuming) existingBytes else 0L,
+                            KEY_TOTAL_BYTES to model.sizeBytes
+                        )
+                    )
 
-                    if (!isSuccess) {
-                        val errMsg = "HTTP error $responseCode al descargar ${model.name}"
-                        Log.e(TAG, errMsg)
-                        return@withContext Result.failure(workDataOf(KEY_ERROR to errMsg))
-                    }
+                    val call = httpClient.newCall(requestBuilder.build())
+                    call.execute().use { response ->
+                        val responseCode = response.code
+                        val isPartial = responseCode == 206
+                        val isSuccess = responseCode == 200 || isPartial
 
-                    val responseBody = response.body
-                        ?: return@withContext Result.failure(workDataOf(KEY_ERROR to "Cuerpo de respuesta vacío"))
+                        if (!isSuccess) {
+                            val errMsg = if (isEn) {
+                                "HTTP error $responseCode downloading ${model.name}"
+                            } else {
+                                "HTTP error $responseCode al descargar ${model.name}"
+                            }
+                            Log.e(TAG, errMsg)
+                            return@withLock Result.failure(workDataOf(KEY_ERROR to errMsg))
+                        }
 
-                    val append = isPartial && isResuming
-                    val initialBytes = if (append) existingBytes else 0L
+                        val responseBody = response.body
+                            ?: return@withLock Result.failure(
+                                workDataOf(
+                                    KEY_ERROR to if (isEn) "Empty response body" else "Cuerpo de respuesta vacío"
+                                )
+                            )
 
-                    FileOutputStream(partFile, append).use { fileOut ->
-                        responseBody.byteStream().use { streamIn ->
-                            val buffer = ByteArray(32768)
-                            var bytesRead: Int
-                            var totalDownloaded = initialBytes
-                            var lastProgressUpdate = System.currentTimeMillis()
+                        val append = isPartial && isResuming
+                        val initialBytes = if (append) existingBytes else 0L
 
-                            while (streamIn.read(buffer).also { bytesRead = it } != -1) {
-                                if (isStopped) {
-                                    Log.i(TAG, "Descarga detenida/cancelada por WorkManager. Se conserva .part para reanudar.")
-                                    return@withContext Result.failure(workDataOf(KEY_ERROR to "Descarga cancelada por el usuario"))
-                                }
+                        FileOutputStream(partFile, append).use { fileOut ->
+                            responseBody.byteStream().use { streamIn ->
+                                var lastProgressUpdate = System.currentTimeMillis()
+                                val buffer = ByteArray(32768)
+                                var totalDownloaded = initialBytes
 
-                                fileOut.write(buffer, 0, bytesRead)
-                                totalDownloaded += bytesRead
+                                while (true) {
+                                    if (isCancelled()) {
+                                        Log.i(TAG, "Descarga detenida/cancelada. Se conserva .part para reanudar.")
+                                        throw CancellationException("Download cancelled")
+                                    }
+                                    val bytesRead = streamIn.read(buffer)
+                                    if (bytesRead == -1) break
+                                    if (isCancelled()) {
+                                        Log.i(TAG, "Descarga detenida/cancelada. Se conserva .part para reanudar.")
+                                        throw CancellationException("Download cancelled")
+                                    }
 
-                                val now = System.currentTimeMillis()
-                                if (now - lastProgressUpdate > 300 || totalDownloaded == model.sizeBytes) {
-                                    lastProgressUpdate = now
-                                    val progressRatio = (totalDownloaded.toFloat() / model.sizeBytes.toFloat()).coerceIn(0f, 1f)
-                                    setProgress(
-                                        workDataOf(
-                                            KEY_PROGRESS to progressRatio,
-                                            KEY_DOWNLOADED_BYTES to totalDownloaded,
-                                            KEY_TOTAL_BYTES to model.sizeBytes
+                                    fileOut.write(buffer, 0, bytesRead)
+                                    totalDownloaded += bytesRead
+
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastProgressUpdate > 300 || totalDownloaded == model.sizeBytes) {
+                                        lastProgressUpdate = now
+                                        val progressRatio = if (model.sizeBytes > 0L) {
+                                            (totalDownloaded.toFloat() / model.sizeBytes.toFloat()).coerceIn(0f, 1f)
+                                        } else 0f
+                                        setProgress(
+                                            workDataOf(
+                                                KEY_PHASE to PHASE_DOWNLOADING,
+                                                KEY_PROGRESS to progressRatio,
+                                                KEY_DOWNLOADED_BYTES to totalDownloaded,
+                                                KEY_TOTAL_BYTES to model.sizeBytes
+                                            )
                                         )
-                                    )
-                                    try {
-                                        val percent = (progressRatio * 100).toInt()
-                                        setForeground(createForegroundInfo(notifId, model.name, percent))
-                                    } catch (_: Exception) {}
+                                        try {
+                                            val percent = (progressRatio * 100).toInt()
+                                            setForeground(
+                                                createForegroundInfo(
+                                                    notifId,
+                                                    model.name,
+                                                    percent,
+                                                    isInstalling = false,
+                                                    isEn = isEn
+                                                )
+                                            )
+                                        } catch (_: Exception) {
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            // 4. Verify SHA-256 Checksum
-            Log.d(TAG, "Verificando SHA-256 de ${partFile.name} (${partFile.length()} bytes)...")
-            val computedSha256 = calculateSha256(partFile)
-            if (!computedSha256.equals(model.sha256, ignoreCase = true)) {
-                Log.e(TAG, "SHA-256 mismatch! Esperado: ${model.sha256}, Calculado: $computedSha256")
-                partFile.delete()
-                return@withContext Result.failure(
-                    workDataOf(KEY_ERROR to "Error de integridad: el checksum SHA-256 no coincide.")
+                // 4. Verify SHA-256, extract into temp folder inside destDir, validate, commit atomically.
+                setProgress(
+                    workDataOf(
+                        KEY_PHASE to PHASE_INSTALLING,
+                        KEY_PROGRESS to 1f,
+                        KEY_DOWNLOADED_BYTES to model.sizeBytes,
+                        KEY_TOTAL_BYTES to model.sizeBytes
+                    )
                 )
-            }
-            Log.i(TAG, "SHA-256 verificado con éxito para ${model.id}")
-
-            // 5. Unpack if ZIP or TAR.BZ2 (with zip-slip security check)
-            var extractedDir: String? = null
-            if (model.type.equals("zip", ignoreCase = true)) {
-                Log.d(TAG, "Descomprimiendo archivo zip con protección contra zip-slip...")
-                extractedDir = unzipSafely(partFile, destDir)
-                partFile.delete()
-                Log.d(TAG, "Extracción de zip completada y archivo .part eliminado.")
-            } else if (model.type.equals("tar.bz2", ignoreCase = true) || model.url.endsWith(".tar.bz2", ignoreCase = true)) {
-                Log.d(TAG, "Descomprimiendo archivo tar.bz2 con protección contra zip-slip...")
-                extractedDir = untarBz2Safely(partFile, destDir)
-                partFile.delete()
-                Log.d(TAG, "Extracción de tar.bz2 completada y archivo .part eliminado.")
-            } else {
-                // If it's a single file
-                val targetFile = File(destDir, "${model.id}.model")
-                if (targetFile.exists()) targetFile.delete()
-                partFile.renameTo(targetFile)
-            }
-
-            // 6. Write installed.json marker file
-            val markerFile = File(destDir, "installed.json")
-            val markerJson = JSONObject().apply {
-                put("id", model.id)
-                put("name", model.name)
-                put("category", model.category)
-                put("sha256", computedSha256)
-                put("sizeBytes", model.sizeBytes)
-                put("installedAt", System.currentTimeMillis())
-                put("type", model.type)
-                if (extractedDir != null) {
-                    put("extractedDir", extractedDir)
+                try {
+                    setForeground(createForegroundInfo(notifId, model.name, 100, isInstalling = true, isEn = isEn))
+                } catch (_: Exception) {
                 }
+
+                val computedSha256 = calculateSha256(partFile, isCancelled = isCancelled)
+                if (!computedSha256.equals(model.sha256, ignoreCase = true)) {
+                    Log.e(TAG, "SHA-256 mismatch! Esperado: ${model.sha256}, Calculado: $computedSha256")
+                    partFile.delete()
+                    return@withLock Result.failure(
+                        workDataOf(
+                            KEY_ERROR to if (isEn) {
+                                "Integrity error: SHA-256 checksum does not match."
+                            } else {
+                                "Error de integridad: el checksum SHA-256 no coincide."
+                            }
+                        )
+                    )
+                }
+
+                val stagedDir = File(destDir, "$EXTRACT_TMP_PREFIX${System.nanoTime()}")
+                if (!stagedDir.mkdirs() && !stagedDir.isDirectory) {
+                    throw IllegalStateException("No se pudo crear carpeta temporal: ${stagedDir.absolutePath}")
+                }
+
+                try {
+                    val extractedDir: String? = when {
+                        model.type.equals("zip", ignoreCase = true) -> {
+                            unzipSafely(partFile, stagedDir, isCancelled = isCancelled)
+                        }
+                        model.type.equals("tar.bz2", ignoreCase = true) ||
+                            model.url.endsWith(".tar.bz2", ignoreCase = true) -> {
+                            untarBz2Safely(partFile, stagedDir, isCancelled = isCancelled)
+                        }
+                        else -> {
+                            val stagedSingle = File(stagedDir, "${model.id}.model")
+                            FileInputStream(partFile).use { input ->
+                                FileOutputStream(stagedSingle).use { output ->
+                                    copyStreamWithCancellation(input, output, isCancelled = isCancelled)
+                                }
+                            }
+                            null
+                        }
+                    }
+
+                    if (isCancelled()) {
+                        throw CancellationException("Installation cancelled after extraction")
+                    }
+
+                    val validationRoot = if (!extractedDir.isNullOrBlank()) {
+                        val sub = File(stagedDir, extractedDir)
+                        if (sub.exists() && sub.isDirectory) sub else stagedDir
+                    } else {
+                        stagedDir.listFiles()?.singleOrNull { it.isDirectory } ?: stagedDir
+                    }
+                    validateExtractedModel(model.id, validationRoot)
+
+                    if (isCancelled()) {
+                        throw CancellationException("Installation cancelled before commit")
+                    }
+
+                    commitStagedDirectory(stagedDir, destDir, extractedDir)
+
+                    val markerJson = JSONObject().apply {
+                        put("id", model.id)
+                        put("name", model.name)
+                        put("category", model.category)
+                        put("sha256", computedSha256)
+                        put("sizeBytes", model.sizeBytes)
+                        put("installedAt", System.currentTimeMillis())
+                        put("type", model.type)
+                        if (!extractedDir.isNullOrBlank()) {
+                            put("extractedDir", extractedDir)
+                        }
+                    }
+                    writeMarkerAtomically(destDir, markerJson)
+
+                    partFile.delete()
+                    Log.i(TAG, "Modelo ${model.id} instalado satisfactoriamente con marcador installed.json")
+                } finally {
+                    try {
+                        if (stagedDir.exists()) {
+                            stagedDir.deleteRecursively()
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+
+                showCompletionNotification(notifId, model.name, isEn)
+                Result.success()
             }
-            markerFile.writeText(markerJson.toString(2))
-            Log.i(TAG, "Modelo ${model.id} instalado satisfactoriamente con marcador installed.json")
-
-            // Update Notification to completed
-            showCompletionNotification(notifId, model.name)
-
-            Result.success()
+        } catch (e: CancellationException) {
+            Log.i(TAG, "Descarga/instalación cancelada para ${model.id}. Se conserva .part para reanudar.")
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Error durante la descarga o procesamiento del modelo ${model.id}", e)
-            Result.failure(workDataOf(KEY_ERROR to (e.localizedMessage ?: "Error desconocido")))
+            Result.failure(
+                workDataOf(
+                    KEY_ERROR to (e.localizedMessage ?: if (isEn) "Unknown error" else "Error desconocido")
+                )
+            )
         }
     }
 
-
-
-    private fun untarBz2Safely(tarBz2File: File, destinationDir: File): String? {
-        val canonicalDestDirPath = destinationDir.canonicalPath
-        var rootDirName: String? = null
-        FileInputStream(tarBz2File).use { fis ->
-            BZip2CompressorInputStream(BufferedInputStream(fis)).use { bzIn ->
-                TarArchiveInputStream(bzIn).use { tarIn ->
-                    var entry = tarIn.nextTarEntry
-                    while (entry != null) {
-                        val entryName = entry.name
-                        val entryFile = File(destinationDir, entryName)
-                        val canonicalEntryPath = entryFile.canonicalPath
-
-                        // Zip slip vulnerability protection
-                        if (!canonicalEntryPath.startsWith(canonicalDestDirPath + File.separator) &&
-                            canonicalEntryPath != canonicalDestDirPath
-                        ) {
-                            throw SecurityException("Entrada tar.bz2 maliciosa detectada (zip-slip): $entryName")
-                        }
-
-                        if (entryName.contains("..")) {
-                            throw SecurityException("Ruta relativa prohibida en entrada tar.bz2: $entryName")
-                        }
-
-                        if (rootDirName == null && entry.isDirectory) {
-                            rootDirName = entryName.trimEnd('/')
-                        } else if (rootDirName == null && entryName.contains("/")) {
-                            rootDirName = entryName.substringBefore("/")
-                        }
-
-                        if (entry.isDirectory) {
-                            entryFile.mkdirs()
-                        } else {
-                            entryFile.parentFile?.mkdirs()
-                            FileOutputStream(entryFile).use { fos ->
-                                tarIn.copyTo(fos)
-                            }
-                        }
-                        entry = tarIn.nextTarEntry
-                    }
-                }
-            }
-        }
-        return rootDirName
-    }
-
-    private fun createNotificationChannel() {
+    private fun createNotificationChannel(isEn: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val name = "Descargas de Modelos"
-            val descriptionText = "Notificaciones de progreso para descarga de modelos de voz"
+            val name = if (isEn) "Model Downloads" else "Descargas de Modelos"
+            val descriptionText = if (isEn) {
+                "Progress notifications for voice model downloads"
+            } else {
+                "Notificaciones de progreso para descarga de modelos de voz"
+            }
             val importance = NotificationManager.IMPORTANCE_LOW
             val channel = NotificationChannel(CHANNEL_ID, name, importance).apply {
                 description = descriptionText
@@ -345,12 +818,31 @@ class ModelDownloadWorker(
         }
     }
 
-    private fun createForegroundInfo(notificationId: Int, modelName: String, progressPercent: Int): ForegroundInfo {
+    private fun createForegroundInfo(
+        notificationId: Int,
+        modelName: String,
+        progressPercent: Int,
+        isInstalling: Boolean,
+        isEn: Boolean
+    ): ForegroundInfo {
+        val title = if (isInstalling) {
+            if (isEn) "Installing $modelName" else "Instalando $modelName"
+        } else {
+            if (isEn) "Downloading $modelName" else "Descargando $modelName"
+        }
+        val text = if (isInstalling) {
+            if (isEn) "Verifying and extracting model..." else "Verificando y extrayendo modelo..."
+        } else if (progressPercent > 0) {
+            if (isEn) "$progressPercent% completed" else "$progressPercent% completado"
+        } else {
+            if (isEn) "Starting download..." else "Iniciando descarga..."
+        }
+
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setContentTitle("Descargando $modelName")
-            .setContentText(if (progressPercent > 0) "$progressPercent% completado" else "Iniciando descarga...")
+            .setContentTitle(title)
+            .setContentText(text)
             .setSmallIcon(R.drawable.app_logo)
-            .setProgress(100, progressPercent, progressPercent == 0)
+            .setProgress(100, progressPercent, isInstalling || progressPercent == 0)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
@@ -362,11 +854,14 @@ class ModelDownloadWorker(
         }
     }
 
-    private fun showCompletionNotification(notificationId: Int, modelName: String) {
+    private fun showCompletionNotification(notificationId: Int, modelName: String, isEn: Boolean) {
         val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setContentTitle("Descarga completada")
-            .setContentText("El modelo $modelName está listo para usar offline.")
+            .setContentTitle(if (isEn) "Download complete" else "Descarga completada")
+            .setContentText(
+                if (isEn) "Model $modelName is ready for offline use."
+                else "El modelo $modelName está listo para usar offline."
+            )
             .setSmallIcon(R.drawable.app_logo)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setAutoCancel(true)

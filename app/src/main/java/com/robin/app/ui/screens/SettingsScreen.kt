@@ -18,6 +18,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.robin.app.MainActivity.RobinTranslations
 import com.robin.app.speech.DownloadStatus
 import com.robin.app.speech.ModelDownloadManager
+import com.robin.app.ui.components.BackgroundDownloadNoticeCard
+import com.robin.app.ui.components.OnResumeEffect
 import com.robin.app.ui.components.rememberRunAfterOptionalNotificationPermission
 import com.robin.app.ui.components.verticalScrollAndCompactLayout
 import com.robin.app.viewmodel.SettingsViewModel
@@ -43,6 +45,11 @@ fun SettingsScreen(
     val totalStorageBytes by viewModel.totalModelsStorageBytes.collectAsStateWithLifecycle()
     val totalMb = totalStorageBytes.toDouble() / (1024.0 * 1024.0)
     val runAfterNotifPermission = rememberRunAfterOptionalNotificationPermission()
+    val isEn = uiLanguage.equals("en", ignoreCase = true)
+
+    OnResumeEffect {
+        viewModel.refreshModelStates()
+    }
 
     Scaffold(
         topBar = {
@@ -50,7 +57,7 @@ fun SettingsScreen(
                 title = { Text(RobinTranslations.get("settings_title", uiLanguage)) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.Default.ArrowBack, contentDescription = "Atrás")
+                        Icon(Icons.Default.ArrowBack, contentDescription = if (isEn) "Back" else "Atrás")
                     }
                 }
             )
@@ -116,8 +123,13 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Guardar historial desde teclado y widget")
-                            Text("Registra lo dictado en la base de datos de Robin", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(if (isEn) "Save history from keyboard & widget" else "Guardar historial desde teclado y widget")
+                            Text(
+                                if (isEn) "Stores dictated text in Robin's local database"
+                                else "Registra lo dictado en la base de datos de Robin",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                         Switch(
                             checked = settings.saveImeFloatingHistory,
@@ -134,8 +146,13 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Límite de historial (Auto-limpieza)")
-                            Text("Elementos máximos conservados en la BD", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(if (isEn) "History limit (Auto-cleanup)" else "Límite de historial (Auto-limpieza)")
+                            Text(
+                                if (isEn) "Maximum items kept in local database"
+                                else "Elementos máximos conservados en la BD",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             listOf(100, 500, 1000).forEach { lim ->
@@ -157,7 +174,11 @@ fun SettingsScreen(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text("Credenciales Cifradas (Android Keystore)", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
+                    Text(
+                        if (isEn) "Encrypted Credentials (Android Keystore)"
+                        else "Credenciales Cifradas (Android Keystore)",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                    )
                     Spacer(modifier = Modifier.height(12.dp))
 
                     OutlinedTextField(
@@ -170,7 +191,14 @@ fun SettingsScreen(
                                 onClick = { showWhisperKey = !showWhisperKey },
                                 modifier = Modifier.testTag("toggle_whisper_key_visibility")
                             ) {
-                                Icon(imageVector = if (showWhisperKey) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null)
+                                Icon(
+                                    imageVector = if (showWhisperKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showWhisperKey) {
+                                        if (isEn) "Hide Whisper API key" else "Ocultar clave API de Whisper"
+                                    } else {
+                                        if (isEn) "Show Whisper API key" else "Mostrar clave API de Whisper"
+                                    }
+                                )
                             }
                         },
                         modifier = Modifier
@@ -213,7 +241,13 @@ fun SettingsScreen(
                         enabled = !isTesting,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(if (isTesting) "Probando..." else "Probar conexión Whisper")
+                        Text(
+                            if (isTesting) {
+                                if (isEn) "Testing..." else "Probando..."
+                            } else {
+                                if (isEn) "Test Whisper connection" else "Probar conexión Whisper"
+                            }
+                        )
                     }
 
                     testResult?.let { res ->
@@ -233,7 +267,14 @@ fun SettingsScreen(
                                 onClick = { showGeminiKey = !showGeminiKey },
                                 modifier = Modifier.testTag("toggle_gemini_key_visibility")
                             ) {
-                                Icon(imageVector = if (showGeminiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null)
+                                Icon(
+                                    imageVector = if (showGeminiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showGeminiKey) {
+                                        if (isEn) "Hide Gemini API key" else "Ocultar clave API de Gemini"
+                                    } else {
+                                        if (isEn) "Show Gemini API key" else "Mostrar clave API de Gemini"
+                                    }
+                                )
                             }
                         },
                         modifier = Modifier
@@ -265,7 +306,11 @@ fun SettingsScreen(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text("Modelos On-Demand (Almacenamiento: %.1f MB)".format(totalMb), style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
+                    Text(
+                        if (isEn) "On-Demand Models (Storage: %.1f MB)".format(totalMb)
+                        else "Modelos On-Demand (Almacenamiento: %.1f MB)".format(totalMb),
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                    )
                     Spacer(modifier = Modifier.height(8.dp))
 
                     Row(
@@ -273,25 +318,34 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Descargar solo por Wi-Fi", fontSize = 13.sp)
+                        Text(
+                            if (isEn) "Download on Wi-Fi only" else "Descargar solo por Wi-Fi",
+                            fontSize = 13.sp
+                        )
                         Switch(
                             checked = settings.downloadWifiOnly,
                             onCheckedChange = { viewModel.setDownloadWifiOnly(it) }
                         )
                     }
 
+                    val hasActiveDownload = models.any {
+                        ModelDownloadManager.isActiveDownloadOrInstall(modelStatesMap[it.id])
+                    }
+                    if (hasActiveDownload) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        BackgroundDownloadNoticeCard(uiLanguage = uiLanguage)
+                    }
+
                     Spacer(modifier = Modifier.height(12.dp))
 
                     models.forEach { model ->
-                        val isDownloaded = ModelDownloadManager.isModelDownloaded(viewModel.getApplication(), model.id)
-                        val downloadStatus = modelStatesMap[model.id]?.status
+                        val modelState = modelStatesMap[model.id]
+                        val isDownloaded = modelState?.status == DownloadStatus.INSTALLED ||
+                            ModelDownloadManager.isModelDownloaded(viewModel.getApplication(), model.id)
+                        val downloadStatus = modelState?.status
                         val statusText = when {
-                            isDownloaded -> if (uiLanguage == "en") "Installed" else "Instalado"
-                            downloadStatus == DownloadStatus.WAITING_FOR_WIFI -> if (uiLanguage == "en") "Waiting for Wi-Fi" else "Esperando Wi-Fi"
-                            downloadStatus == DownloadStatus.DOWNLOADING -> if (uiLanguage == "en") "Downloading..." else "Descargando..."
-                            downloadStatus == DownloadStatus.ENQUEUED -> if (uiLanguage == "en") "Queued" else "En cola"
-                            downloadStatus == DownloadStatus.FAILED -> if (uiLanguage == "en") "Failed" else "Falló"
-                            else -> if (uiLanguage == "en") "Not downloaded" else "No descargado"
+                            isDownloaded -> if (isEn) "Installed" else "Instalado"
+                            else -> ModelDownloadManager.formatDownloadProgressLabel(modelState, uiLanguage)
                         }
                         Row(
                             modifier = Modifier
@@ -306,13 +360,14 @@ fun SettingsScreen(
                             }
                             if (isDownloaded) {
                                 TextButton(onClick = { viewModel.deleteModel(model.id) }) {
-                                    Text(if (uiLanguage == "en") "Delete" else "Borrar", color = MaterialTheme.colorScheme.error, fontSize = 11.sp)
+                                    Text(if (isEn) "Delete" else "Borrar", color = MaterialTheme.colorScheme.error, fontSize = 11.sp)
                                 }
                             } else {
                                 val btnLabel = when (downloadStatus) {
-                                    DownloadStatus.WAITING_FOR_WIFI -> if (uiLanguage == "en") "Waiting for Wi-Fi" else "Esperando Wi-Fi"
-                                    DownloadStatus.DOWNLOADING -> if (uiLanguage == "en") "Downloading..." else "Descargando..."
-                                    else -> if (uiLanguage == "en") "Download" else "Descargar"
+                                    DownloadStatus.INSTALLING -> ModelDownloadManager.formatDownloadProgressLabel(modelState, uiLanguage)
+                                    DownloadStatus.DOWNLOADING -> ModelDownloadManager.formatDownloadProgressLabel(modelState, uiLanguage)
+                                    DownloadStatus.WAITING_FOR_WIFI -> if (isEn) "Waiting for Wi-Fi" else "Esperando Wi-Fi"
+                                    else -> if (isEn) "Download" else "Descargar"
                                 }
                                 Button(
                                     onClick = { runAfterNotifPermission { viewModel.downloadModel(model.id) } },

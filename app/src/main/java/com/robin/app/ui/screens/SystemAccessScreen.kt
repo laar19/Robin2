@@ -102,7 +102,7 @@ fun SystemAccessScreen(
     ) {
         RobinHeaderSection(
             uiLanguage = uiLanguage,
-            statusText = "Acceso SO",
+            statusText = if (uiLanguage == "en") "OS Access" else "Acceso SO",
             onSettingsClick = onNavigateToSettings
         )
 

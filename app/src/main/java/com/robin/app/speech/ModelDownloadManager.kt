@@ -45,6 +45,7 @@ enum class DownloadStatus {
     ENQUEUED,
     WAITING_FOR_WIFI,
     DOWNLOADING,
+    INSTALLING,
     INSTALLED,
     FAILED
 }
@@ -166,17 +167,47 @@ object ModelDownloadManager {
     @Volatile
     internal var workEnqueuerOverride: ((Context, String, androidx.work.OneTimeWorkRequest) -> Unit)? = null
 
+    internal data class ExistingWorkSnapshot(
+        val state: WorkInfo.State,
+        val requiredNetworkType: NetworkType?
+    )
+
     /**
-     * Starts download via WorkManager CoroutineWorker with Wi-Fi constraint support.
+     * Decides how to handle a new download request for the same model:
+     * - If work is already RUNNING -> KEEP (never kill/duplicate an active download or install).
+     * - If work is ENQUEUED/BLOCKED with the same network constraint -> KEEP.
+     * - If work is ENQUEUED/BLOCKED and the network constraint changed -> REPLACE.
+     * - Otherwise (empty or terminal states) -> REPLACE.
+     */
+    internal fun resolveWorkPolicy(
+        existing: List<ExistingWorkSnapshot>,
+        desiredNetworkType: NetworkType
+    ): ExistingWorkPolicy {
+        if (existing.any { it.state == WorkInfo.State.RUNNING }) {
+            return ExistingWorkPolicy.KEEP
+        }
+        val pending = existing.firstOrNull {
+            it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.BLOCKED
+        }
+        if (pending != null) {
+            return if (pending.requiredNetworkType == desiredNetworkType) {
+                ExistingWorkPolicy.KEEP
+            } else {
+                ExistingWorkPolicy.REPLACE
+            }
+        }
+        return ExistingWorkPolicy.REPLACE
+    }
+
+    /**
+     * Starts download via WorkManager CoroutineWorker with Wi-Fi constraint support
+     * and safe KEEP/REPLACE deduplication.
      */
     fun downloadModel(context: Context, modelId: String, wifiOnly: Boolean = false) {
-        val constraints = Constraints.Builder().apply {
-            if (wifiOnly) {
-                setRequiredNetworkType(NetworkType.UNMETERED)
-            } else {
-                setRequiredNetworkType(NetworkType.CONNECTED)
-            }
-        }.build()
+        val desiredNetworkType = if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(desiredNetworkType)
+            .build()
 
         val workRequest = OneTimeWorkRequestBuilder<ModelDownloadWorker>()
             .setConstraints(constraints)
@@ -190,11 +221,23 @@ object ModelDownloadManager {
             return
         }
 
-        WorkManager.getInstance(context).enqueueUniqueWork(
-            "model_download_$modelId",
-            ExistingWorkPolicy.REPLACE,
-            workRequest
-        )
+        val wm = WorkManager.getInstance(context)
+        val uniqueWorkName = "model_download_$modelId"
+        val policy = try {
+            val infos = wm.getWorkInfosForUniqueWork(uniqueWorkName).get()
+            val snapshots = infos.map { info ->
+                ExistingWorkSnapshot(
+                    state = info.state,
+                    requiredNetworkType = info.constraints.requiredNetworkType
+                )
+            }
+            resolveWorkPolicy(snapshots, desiredNetworkType)
+        } catch (_: Exception) {
+            // Fail safe: never interrupt an unknown potentially running worker.
+            ExistingWorkPolicy.KEEP
+        }
+
+        wm.enqueueUniqueWork(uniqueWorkName, policy, workRequest)
     }
 
     fun cancelDownload(context: Context, modelId: String) {
@@ -215,6 +258,102 @@ object ModelDownloadManager {
         } catch (_: Exception) {
             false
         }
+    }
+
+    internal fun mapWorkInfoToModelState(
+        context: Context,
+        modelId: String,
+        latest: WorkInfo?,
+        wifiOnly: Boolean
+    ): ModelState {
+        if (isModelDownloaded(context, modelId)) {
+            val catalog = loadCatalog(context)
+            val size = catalog.firstOrNull { it.id == modelId }?.sizeBytes ?: 0L
+            return ModelState(
+                status = DownloadStatus.INSTALLED,
+                progress = 1.0f,
+                downloadedBytes = size,
+                totalBytes = size
+            )
+        }
+
+        if (latest == null) {
+            return ModelState(status = DownloadStatus.NOT_DOWNLOADED)
+        }
+
+        return when (latest.state) {
+            WorkInfo.State.RUNNING -> {
+                val phase = latest.progress.getString(ModelDownloadWorker.KEY_PHASE)
+                val progress = latest.progress.getFloat(ModelDownloadWorker.KEY_PROGRESS, 0f)
+                val downloaded = latest.progress.getLong(ModelDownloadWorker.KEY_DOWNLOADED_BYTES, 0L)
+                val total = latest.progress.getLong(ModelDownloadWorker.KEY_TOTAL_BYTES, 0L)
+                val status = if (phase == ModelDownloadWorker.PHASE_INSTALLING) {
+                    DownloadStatus.INSTALLING
+                } else {
+                    DownloadStatus.DOWNLOADING
+                }
+                ModelState(
+                    status = status,
+                    progress = progress,
+                    downloadedBytes = downloaded,
+                    totalBytes = total
+                )
+            }
+            WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED -> {
+                val requiresUnmetered = latest.constraints.requiredNetworkType == NetworkType.UNMETERED
+                if (requiresUnmetered && isMeteredOrNonWifi(context)) {
+                    ModelState(status = DownloadStatus.WAITING_FOR_WIFI, progress = 0f)
+                } else {
+                    ModelState(status = DownloadStatus.ENQUEUED, progress = 0f)
+                }
+            }
+            WorkInfo.State.SUCCEEDED -> {
+                if (isModelDownloaded(context, modelId)) {
+                    ModelState(status = DownloadStatus.INSTALLED, progress = 1f)
+                } else {
+                    ModelState(status = DownloadStatus.NOT_DOWNLOADED)
+                }
+            }
+            WorkInfo.State.FAILED -> {
+                val error = latest.outputData.getString(ModelDownloadWorker.KEY_ERROR)
+                ModelState(status = DownloadStatus.FAILED, errorMessage = error)
+            }
+            WorkInfo.State.CANCELLED -> {
+                ModelState(status = DownloadStatus.NOT_DOWNLOADED)
+            }
+        }
+    }
+
+    /**
+     * Synchronous snapshot used on Activity ON_RESUME to refresh UI immediately after returning
+     * from background (e.g., when OEM battery managers paused or resumed WorkManager).
+     */
+    fun getSnapshotState(context: Context, modelId: String, wifiOnly: Boolean): ModelState {
+        if (isModelDownloaded(context, modelId)) {
+            val catalog = loadCatalog(context)
+            val size = catalog.firstOrNull { it.id == modelId }?.sizeBytes ?: 0L
+            return ModelState(
+                status = DownloadStatus.INSTALLED,
+                progress = 1.0f,
+                downloadedBytes = size,
+                totalBytes = size
+            )
+        }
+        val wm = try {
+            WorkManager.getInstance(context)
+        } catch (_: Exception) {
+            null
+        } ?: return ModelState(status = DownloadStatus.NOT_DOWNLOADED)
+
+        val latest = try {
+            val infos = wm.getWorkInfosForUniqueWork("model_download_$modelId").get()
+            infos.firstOrNull { it.state == WorkInfo.State.RUNNING }
+                ?: infos.firstOrNull { it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.BLOCKED }
+                ?: infos.firstOrNull()
+        } catch (_: Exception) {
+            null
+        }
+        return mapWorkInfoToModelState(context, modelId, latest, wifiOnly)
     }
 
     /**
@@ -259,55 +398,43 @@ object ModelDownloadManager {
             wm.getWorkInfosForUniqueWorkFlow("model_download_$modelId"),
             wifiOnlyFlow
         ) { workInfos, wifiOnly ->
-            if (isModelDownloaded(context, modelId)) {
-                val catalog = loadCatalog(context)
-                val size = catalog.firstOrNull { it.id == modelId }?.sizeBytes ?: 0L
-                return@combine ModelState(
-                    status = DownloadStatus.INSTALLED,
-                    progress = 1.0f,
-                    downloadedBytes = size,
-                    totalBytes = size
-                )
-            }
+            val latest = workInfos.firstOrNull { it.state == WorkInfo.State.RUNNING }
+                ?: workInfos.firstOrNull { it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.BLOCKED }
+                ?: workInfos.firstOrNull()
+            mapWorkInfoToModelState(context, modelId, latest, wifiOnly)
+        }
+    }
 
-            val latest = workInfos.firstOrNull()
-                ?: return@combine ModelState(status = DownloadStatus.NOT_DOWNLOADED)
+    fun isActiveDownloadOrInstall(state: ModelState?): Boolean {
+        val status = state?.status ?: return false
+        return status == DownloadStatus.DOWNLOADING || status == DownloadStatus.INSTALLING
+    }
 
-            when (latest.state) {
-                WorkInfo.State.RUNNING -> {
-                    val progress = latest.progress.getFloat(ModelDownloadWorker.KEY_PROGRESS, 0f)
-                    val downloaded = latest.progress.getLong(ModelDownloadWorker.KEY_DOWNLOADED_BYTES, 0L)
-                    val total = latest.progress.getLong(ModelDownloadWorker.KEY_TOTAL_BYTES, 0L)
-                    ModelState(
-                        status = DownloadStatus.DOWNLOADING,
-                        progress = progress,
-                        downloadedBytes = downloaded,
-                        totalBytes = total
-                    )
-                }
-                WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED -> {
-                    if (wifiOnly && isMeteredOrNonWifi(context)) {
-                        ModelState(status = DownloadStatus.WAITING_FOR_WIFI, progress = 0f)
-                    } else {
-                        ModelState(status = DownloadStatus.ENQUEUED, progress = 0f)
-                    }
-                }
-                WorkInfo.State.SUCCEEDED -> {
-                    if (isModelDownloaded(context, modelId)) {
-                        ModelState(status = DownloadStatus.INSTALLED, progress = 1f)
-                    } else {
-                        ModelState(status = DownloadStatus.NOT_DOWNLOADED)
-                    }
-                }
-                WorkInfo.State.FAILED -> {
-                    val error = latest.outputData.getString(ModelDownloadWorker.KEY_ERROR)
-                        ?: "Error en la descarga"
-                    ModelState(status = DownloadStatus.FAILED, errorMessage = error)
-                }
-                WorkInfo.State.CANCELLED -> {
-                    ModelState(status = DownloadStatus.NOT_DOWNLOADED)
+    fun backgroundDownloadNotice(uiLanguage: String): String {
+        return if (uiLanguage.equals("en", ignoreCase = true)) {
+            "Keep Robin open until it finishes; some phones pause downloads in the background"
+        } else {
+            "Mantén Robin abierta hasta que termine; algunos teléfonos pausan la descarga en segundo plano"
+        }
+    }
+
+    fun formatDownloadProgressLabel(state: ModelState?, uiLanguage: String): String {
+        val isEn = uiLanguage.equals("en", ignoreCase = true)
+        return when (state?.status) {
+            DownloadStatus.INSTALLING -> if (isEn) "Installing..." else "Instalando..."
+            DownloadStatus.DOWNLOADING -> {
+                val pct = (state.progress * 100f).toInt().coerceIn(0, 100)
+                if (pct > 0 || state.totalBytes > 0L) {
+                    if (isEn) "Downloading... $pct%" else "Descargando... $pct %"
+                } else {
+                    if (isEn) "Downloading..." else "Descargando..."
                 }
             }
+            DownloadStatus.WAITING_FOR_WIFI -> if (isEn) "Waiting for Wi-Fi" else "Esperando Wi-Fi"
+            DownloadStatus.ENQUEUED -> if (isEn) "Queued" else "En cola"
+            DownloadStatus.FAILED -> if (isEn) "Failed" else "Falló"
+            DownloadStatus.INSTALLED -> if (isEn) "Installed" else "Instalado"
+            else -> if (isEn) "Not downloaded" else "No descargado"
         }
     }
 

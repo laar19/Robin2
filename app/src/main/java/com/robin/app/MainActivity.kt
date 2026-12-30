@@ -19,6 +19,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.compose.NavHost
@@ -107,10 +108,10 @@ class MainActivity : ComponentActivity() {
     object RobinTranslations {
         fun get(key: String, lang: String): String {
             val strings = mapOf(
-                "app_subtitle" to Pair("Robin Smart Assistant for voice text processing", "Asistente Inteligente Robin para procesamiento de voz y texto"),
+                "app_subtitle" to Pair("Offline & cloud voice assistant", "Asistente de voz local y en nube"),
                 "stt_tab" to Pair("STT (Voice)", "STT (Voz)"),
                 "tts_tab" to Pair("TTS (Text)", "TTS (Texto)"),
-                "quick_access_tab" to Pair("OS Dictation", "Acceso SO"),
+                "quick_access_tab" to Pair("OS Voice", "Acceso SO"),
                 "history_tab" to Pair("History", "Historial"),
                 "title_stt" to Pair("Local STT Voice Processor", "Procesador de Voz STT Local"),
                 "desc_stt" to Pair("Speak and let Robin transcribe offline or via custom API configurations.", "Habla y deja que Robin transcriba en modo offline o mediante APIs configuradas."),
@@ -126,12 +127,12 @@ class MainActivity : ComponentActivity() {
                 "search_hist" to Pair("Search in history...", "Buscar en transcripciones..."),
                 "empty_hist" to Pair("History is empty", "Historial vacío"),
                 "clear_all" to Pair("Clear All History", "Limpiar Todo el Historial"),
-                "stats_trans" to Pair("Transcriptions", "Transcr."),
-                "stats_secs" to Pair("Total Seconds", "Horas/Secs"),
-                "stats_cost" to Pair("Cloud Cost (est.)", "Costo (estimado)"),
+                "stats_trans" to Pair("Transcripts", "Transcr."),
+                "stats_secs" to Pair("Duration", "Duración"),
+                "stats_cost" to Pair("Cost (est.)", "Costo (est.)"),
                 "settings_title" to Pair("Robin AI Preferences", "Configuraciones Robin AI"),
                 "theme_label" to Pair("Dark Aesthetic Theme", "Tema Estético Oscuro"),
-                "lang_label" to Pair("Interface Language", "Language / Idioma"),
+                "lang_label" to Pair("Interface Language", "Idioma de la interfaz"),
                 "retry_btn" to Pair("Retry", "Reintentar"),
                 "discard_audio" to Pair("Discard Audio", "Descartar Audio"),
                 "pending_retry_msg" to Pair("Saved audio ready to retry transcription", "Audio guardado listo para reintentar")
@@ -208,7 +209,13 @@ fun RobinAppNavigation(
                                 }
                             },
                             icon = { Icon(screen.icon, contentDescription = null) },
-                            label = { Text(MainActivity.RobinTranslations.get(screen.titleKey, uiLanguage)) }
+                            label = {
+                                Text(
+                                    text = MainActivity.RobinTranslations.get(screen.titleKey, uiLanguage),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         )
                     }
                 }

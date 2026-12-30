@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -78,9 +79,17 @@ fun HistoryScreen(
                         "json" -> viewModel.exportToJson(out, history)
                     }
                 }
-                Toast.makeText(context, "Archivo exportado exitosamente", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    context,
+                    if (uiLanguage == "en") "File exported successfully" else "Archivo exportado exitosamente",
+                    Toast.LENGTH_SHORT
+                ).show()
             } catch (e: Exception) {
-                Toast.makeText(context, "Error exportando: ${e.message}", Toast.LENGTH_LONG).show()
+                Toast.makeText(
+                    context,
+                    if (uiLanguage == "en") "Export error: ${e.message}" else "Error exportando: ${e.message}",
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
     }
@@ -92,7 +101,7 @@ fun HistoryScreen(
     ) {
         RobinHeaderSection(
             uiLanguage = uiLanguage,
-            statusText = "Historial",
+            statusText = if (uiLanguage == "en") "History" else "Historial",
             onSettingsClick = onNavigateToSettings
         )
 
@@ -114,13 +123,30 @@ fun HistoryScreen(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 // Analytics Cards
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MetricMiniCard(title = RobinTranslations.get("stats_trans", uiLanguage), value = "$totalTrans", modifier = Modifier.weight(1f))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Max),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    MetricMiniCard(
+                        title = RobinTranslations.get("stats_trans", uiLanguage),
+                        value = "$totalTrans",
+                        modifier = Modifier.weight(1f).fillMaxHeight()
+                    )
                     val hours = totalSecs / 3600
                     val mins = (totalSecs % 3600) / 60
                     val durStr = if (hours > 0) "${hours}h ${mins}m" else "${mins}m ${totalSecs % 60}s"
-                    MetricMiniCard(title = RobinTranslations.get("stats_secs", uiLanguage), value = durStr, modifier = Modifier.weight(1f))
-                    MetricMiniCard(title = RobinTranslations.get("stats_cost", uiLanguage), value = "$%.4f".format(estimatedCost), modifier = Modifier.weight(1f))
+                    MetricMiniCard(
+                        title = RobinTranslations.get("stats_secs", uiLanguage),
+                        value = durStr,
+                        modifier = Modifier.weight(1f).fillMaxHeight()
+                    )
+                    MetricMiniCard(
+                        title = RobinTranslations.get("stats_cost", uiLanguage),
+                        value = "$%.4f".format(estimatedCost),
+                        modifier = Modifier.weight(1f).fillMaxHeight()
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -134,7 +160,11 @@ fun HistoryScreen(
                     trailingIcon = {
                         if (searchQuery.isNotBlank()) {
                             IconButton(onClick = { viewModel.searchQuery.value = "" }) {
-                                Icon(Icons.Default.Clear, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(
+                                    Icons.Default.Clear,
+                                    contentDescription = if (uiLanguage == "en") "Clear search" else "Limpiar búsqueda",
+                                    modifier = Modifier.size(16.dp)
+                                )
                             }
                         }
                     },
@@ -156,7 +186,7 @@ fun HistoryScreen(
                     FilterChip(
                         selected = favoritesOnly,
                         onClick = { viewModel.favoritesOnlyFilter.value = !favoritesOnly },
-                        label = { Text("Favoritos", fontSize = 11.sp) },
+                        label = { Text(if (uiLanguage == "en") "Favorites" else "Favoritos", fontSize = 11.sp) },
                         leadingIcon = {
                             Icon(
                                 imageVector = if (favoritesOnly) Icons.Default.Star else Icons.Default.StarBorder,
@@ -167,7 +197,14 @@ fun HistoryScreen(
                     )
 
                     // Source Filters: App, IME, Widget, File
-                    listOf("" to "Todos los orígenes", "app" to "App", "ime" to "Teclado IME", "widget" to "Widget", "file" to "Archivos").forEach { (srcKey, label) ->
+                    val isEn = uiLanguage.equals("en", ignoreCase = true)
+                    listOf(
+                        "" to if (isEn) "All sources" else "Todos los orígenes",
+                        "app" to "App",
+                        "ime" to if (isEn) "IME Keyboard" else "Teclado IME",
+                        "widget" to "Widget",
+                        "file" to if (isEn) "Files" else "Archivos"
+                    ).forEach { (srcKey, label) ->
                         FilterChip(
                             selected = sourceFilter == srcKey,
                             onClick = { viewModel.selectedSourceFilter.value = srcKey },
@@ -184,7 +221,12 @@ fun HistoryScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Exportar:", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        if (uiLanguage == "en") "Export:" else "Exportar:",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     FilledTonalButton(
                         onClick = {
                             exportFormatToSave = "txt"
@@ -337,9 +379,28 @@ fun MetricMiniCard(title: String, value: String, modifier: Modifier = Modifier) 
         shape = RoundedCornerShape(12.dp),
         modifier = modifier
     ) {
-        Column(modifier = Modifier.padding(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(title, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(value, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Text(
+                text = title,
+                fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = value,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -401,7 +462,7 @@ fun HistoryItemCard(
                     IconButton(onClick = onToggleFavorite, modifier = Modifier.size(28.dp)) {
                         Icon(
                             imageVector = if (item.isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
-                            contentDescription = "Favorito",
+                            contentDescription = if (uiLanguage == "en") "Favorite" else "Favorito",
                             tint = if (item.isFavorite) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(18.dp)
                         )
@@ -409,7 +470,7 @@ fun HistoryItemCard(
                     IconButton(onClick = onDelete, modifier = Modifier.size(28.dp)) {
                         Icon(
                             imageVector = Icons.Default.DeleteOutline,
-                            contentDescription = "Borrar",
+                            contentDescription = if (uiLanguage == "en") "Delete" else "Borrar",
                             tint = MaterialTheme.colorScheme.error,
                             modifier = Modifier.size(18.dp)
                         )
@@ -462,11 +523,19 @@ fun HistoryItemCard(
                         onClick = {
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             clipboard.setPrimaryClip(ClipData.newPlainText("Robin Transcript", item.text))
-                            Toast.makeText(context, "Copiado", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                context,
+                                if (uiLanguage == "en") "Copied" else "Copiado",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         },
                         modifier = Modifier.size(24.dp)
                     ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "Copiar", modifier = Modifier.size(15.dp))
+                        Icon(
+                            Icons.Default.ContentCopy,
+                            contentDescription = if (uiLanguage == "en") "Copy" else "Copiar",
+                            modifier = Modifier.size(15.dp)
+                        )
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                     IconButton(
@@ -476,11 +545,20 @@ fun HistoryItemCard(
                                 putExtra(Intent.EXTRA_TEXT, item.text)
                                 type = "text/plain"
                             }
-                            context.startActivity(Intent.createChooser(sendIntent, "Compartir transcripción"))
+                            context.startActivity(
+                                Intent.createChooser(
+                                    sendIntent,
+                                    if (uiLanguage == "en") "Share transcript" else "Compartir transcripción"
+                                )
+                            )
                         },
                         modifier = Modifier.size(24.dp)
                     ) {
-                        Icon(Icons.Default.Share, contentDescription = "Compartir", modifier = Modifier.size(15.dp))
+                        Icon(
+                            Icons.Default.Share,
+                            contentDescription = if (uiLanguage == "en") "Share" else "Compartir",
+                            modifier = Modifier.size(15.dp)
+                        )
                     }
                 }
             }

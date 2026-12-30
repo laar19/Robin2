@@ -20,6 +20,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.robin.app.MainActivity.RobinTranslations
 import com.robin.app.speech.DownloadStatus
 import com.robin.app.speech.ModelDownloadManager
+import com.robin.app.ui.components.BackgroundDownloadNoticeCard
+import com.robin.app.ui.components.OnResumeEffect
 import com.robin.app.ui.components.RobinHeaderSection
 import com.robin.app.ui.components.TextStyleWithSafeSize
 import com.robin.app.ui.components.rememberRunAfterOptionalNotificationPermission
@@ -38,14 +40,19 @@ fun TtsScreen(
     val pitch by viewModel.currentTtsPitch.collectAsStateWithLifecycle()
     val isPiperDownloaded by viewModel.isPiperDownloaded.collectAsStateWithLifecycle()
     val modelStatesMap by viewModel.modelStatesMap.collectAsStateWithLifecycle()
-    val piperState = modelStatesMap[ModelDownloadManager.PIPER_ES]?.status
-        ?: modelStatesMap[ModelDownloadManager.PIPER_EN]?.status
+    val piperModelState = modelStatesMap[ModelDownloadManager.PIPER_ES]
+        ?: modelStatesMap[ModelDownloadManager.PIPER_EN]
+    val piperState = piperModelState?.status
     val uiLanguage by viewModel.uiLanguage.collectAsStateWithLifecycle()
     val statusLabel by viewModel.statusLabel.collectAsStateWithLifecycle()
 
     val isPiperGenerating by viewModel.isPiperGenerating.collectAsStateWithLifecycle()
     val isPiperPlaying by viewModel.isPiperPlaying.collectAsStateWithLifecycle()
     val lastPiperFile by viewModel.lastGeneratedPiperFile.collectAsStateWithLifecycle()
+
+    OnResumeEffect {
+        viewModel.refreshModelStates()
+    }
 
     LaunchedEffect(Unit) {
         viewModel.importedTtsText.collect { loadedText ->
@@ -124,8 +131,9 @@ fun TtsScreen(
                                 Text("Piper TTS (Neural)", style = TextStyleWithSafeSize())
                                 if (!isPiperDownloaded) {
                                     val subLabel = when (piperState) {
-                                        DownloadStatus.WAITING_FOR_WIFI -> if (uiLanguage == "en") "Waiting for Wi-Fi" else "Esperando Wi-Fi"
-                                        DownloadStatus.DOWNLOADING -> if (uiLanguage == "en") "Downloading..." else "Descargando..."
+                                        DownloadStatus.WAITING_FOR_WIFI,
+                                        DownloadStatus.DOWNLOADING,
+                                        DownloadStatus.INSTALLING -> ModelDownloadManager.formatDownloadProgressLabel(piperModelState, uiLanguage)
                                         else -> if (uiLanguage == "en") "not downloaded" else "sin descargar"
                                     }
                                     Text(subLabel, fontSize = 10.sp)
@@ -144,33 +152,40 @@ fun TtsScreen(
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.3f))
                 ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(imageVector = Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(24.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                if (uiLanguage == "en") "Piper model missing" else "Falta modelo de Piper",
-                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
-                            )
-                            Text(
-                                when (piperState) {
-                                    DownloadStatus.WAITING_FOR_WIFI -> if (uiLanguage == "en") "Waiting for Wi-Fi to start download." else "Esperando Wi-Fi para iniciar la descarga."
-                                    else -> if (uiLanguage == "en") "Download the neural voice to use Piper offline." else "Descarga la voz neuronal para usar Piper sin conexión."
-                                },
-                                style = MaterialTheme.typography.bodySmall
-                            )
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(imageVector = Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(24.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    if (uiLanguage == "en") "Piper model missing" else "Falta modelo de Piper",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                                )
+                                Text(
+                                    when (piperState) {
+                                        DownloadStatus.WAITING_FOR_WIFI -> if (uiLanguage == "en") "Waiting for Wi-Fi to start download." else "Esperando Wi-Fi para iniciar la descarga."
+                                        DownloadStatus.DOWNLOADING,
+                                        DownloadStatus.INSTALLING -> ModelDownloadManager.formatDownloadProgressLabel(piperModelState, uiLanguage)
+                                        else -> if (uiLanguage == "en") "Download the neural voice to use Piper offline." else "Descarga la voz neuronal para usar Piper sin conexión."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                            val btnLabel = when (piperState) {
+                                DownloadStatus.WAITING_FOR_WIFI,
+                                DownloadStatus.DOWNLOADING,
+                                DownloadStatus.INSTALLING -> ModelDownloadManager.formatDownloadProgressLabel(piperModelState, uiLanguage)
+                                else -> if (uiLanguage == "en") "Download" else "Descargar"
+                            }
+                            val runAfterNotifPermission = rememberRunAfterOptionalNotificationPermission()
+                            Button(onClick = { runAfterNotifPermission { viewModel.downloadPiperModel("piper_es") } }) {
+                                Text(btnLabel, fontSize = 10.sp)
+                            }
                         }
-                        val btnLabel = when (piperState) {
-                            DownloadStatus.WAITING_FOR_WIFI -> if (uiLanguage == "en") "Waiting for Wi-Fi" else "Esperando Wi-Fi"
-                            DownloadStatus.DOWNLOADING -> if (uiLanguage == "en") "Downloading..." else "Descargando..."
-                            else -> if (uiLanguage == "en") "Download" else "Descargar"
-                        }
-                        val runAfterNotifPermission = rememberRunAfterOptionalNotificationPermission()
-                        Button(onClick = { runAfterNotifPermission { viewModel.downloadPiperModel("piper_es") } }) {
-                            Text(btnLabel, fontSize = 10.sp)
+                        if (ModelDownloadManager.isActiveDownloadOrInstall(piperModelState)) {
+                            BackgroundDownloadNoticeCard(uiLanguage = uiLanguage)
                         }
                     }
                 }
@@ -243,7 +258,10 @@ fun TtsScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                        Text("Generando audio neuronal con Piper...", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold))
+                        Text(
+                            if (uiLanguage == "en") "Generating neural audio with Piper..." else "Generando audio neuronal con Piper...",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold)
+                        )
                     }
                 }
             }
@@ -259,7 +277,13 @@ fun TtsScreen(
                 ) {
                     Icon(imageVector = if (isPiperPlaying) Icons.Filled.Stop else Icons.Filled.VolumeUp, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(if (isPiperGenerating) "Generando..." else RobinTranslations.get("speak_btn", uiLanguage))
+                    Text(
+                        if (isPiperGenerating) {
+                            if (uiLanguage == "en") "Generating..." else "Generando..."
+                        } else {
+                            RobinTranslations.get("speak_btn", uiLanguage)
+                        }
+                    )
                 }
 
                 if (currentTtsEngine == "piper" && lastPiperFile != null && lastPiperFile!!.exists()) {
@@ -270,7 +294,7 @@ fun TtsScreen(
                     ) {
                         Icon(Icons.Default.Share, contentDescription = null)
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Exportar WAV")
+                        Text(if (uiLanguage == "en") "Export WAV" else "Exportar WAV")
                     }
                 }
             }

@@ -12,6 +12,7 @@ import com.robin.app.api.WhisperApiException
 import com.robin.app.data.RobinUserSettings
 import com.robin.app.data.SecureStorage
 import com.robin.app.data.SettingsRepository
+import com.robin.app.speech.DownloadStatus
 import com.robin.app.speech.ModelDownloadManager
 import com.robin.app.speech.ModelState
 import com.robin.app.speech.SpeechModel
@@ -128,7 +129,28 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     fun setDownloadWifiOnly(enabled: Boolean) {
         viewModelScope.launch {
             settingsRepo.setDownloadWifiOnly(enabled)
+            val app = getApplication<Application>()
+            // If any model is currently queued/waiting (not RUNNING), re-enqueue with the updated
+            // network constraint so resolveWorkPolicy replaces only waiting work and keeps RUNNING work.
+            speechModels.value.forEach { model ->
+                val state = ModelDownloadManager.getSnapshotState(app, model.id, enabled)
+                if (state.status == DownloadStatus.WAITING_FOR_WIFI || state.status == DownloadStatus.ENQUEUED) {
+                    ModelDownloadManager.downloadModel(app, model.id, wifiOnly = enabled)
+                }
+            }
+            refreshModelStates()
         }
+    }
+
+    fun refreshModelStates() {
+        val app = getApplication<Application>()
+        val wifiOnly = userSettings.value.downloadWifiOnly
+        val updated = modelStatesMap.value.toMutableMap()
+        speechModels.value.forEach { model ->
+            updated[model.id] = ModelDownloadManager.getSnapshotState(app, model.id, wifiOnly)
+        }
+        modelStatesMap.value = updated
+        totalModelsStorageBytes.value = ModelDownloadManager.getTotalModelsStorageBytes(app)
     }
 
     fun setMaxHistoryItemsLimit(limit: Int) {
@@ -207,7 +229,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 val msg = if (ex is WhisperApiException) {
                     if (uiLang == "en") ex.messageEn else ex.messageEs
                 } else {
-                    ex.localizedMessage ?: "Error de conexión"
+                    ex.localizedMessage ?: if (uiLang == "en") "Connection error" else "Error de conexión"
                 }
                 _testConnectionResult.value = "Error: $msg"
             }

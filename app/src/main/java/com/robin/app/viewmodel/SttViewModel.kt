@@ -96,6 +96,7 @@ class SttViewModel @JvmOverloads constructor(
     val currentLanguage = MutableStateFlow("es")
     val chosenEngine = MutableStateFlow("android_stt")
     val uiLanguage = MutableStateFlow("es")
+    private var latestWifiOnly = false
 
     // Model statuses
     val isVoskDownloaded = MutableStateFlow(false)
@@ -156,6 +157,7 @@ class SttViewModel @JvmOverloads constructor(
             settingsRepo.userSettingsFlow.collect { settings ->
                 uiLanguage.value = settings.uiLanguage
                 currentLanguage.value = settings.audioLanguage
+                latestWifiOnly = settings.downloadWifiOnly
                 val engineToApply = synchronized(engineSelectionLock) {
                     val pending = pendingEngineSelection
                     if (pending == null) {
@@ -244,6 +246,16 @@ class SttViewModel @JvmOverloads constructor(
         totalModelsStorageBytes.value = ModelDownloadManager.getTotalModelsStorageBytes(app)
     }
 
+    fun refreshModelStates() {
+        val app = getApplication<Application>()
+        val updated = modelStatesMap.value.toMutableMap()
+        ModelDownloadManager.loadCatalog(app).forEach { model ->
+            updated[model.id] = ModelDownloadManager.getSnapshotState(app, model.id, latestWifiOnly)
+        }
+        modelStatesMap.value = updated
+        checkModelStatuses()
+    }
+
     private fun initModelObservers() {
         val app = getApplication<Application>()
         val catalog = ModelDownloadManager.loadCatalog(app)
@@ -254,16 +266,46 @@ class SttViewModel @JvmOverloads constructor(
                     current[model.id] = state
                     modelStatesMap.value = current
                     checkModelStatuses()
-                    if (state.status == DownloadStatus.WAITING_FOR_WIFI &&
-                        (_sttStatus.value == SttStatus.DOWNLOADING || _sttStatus.value == SttStatus.IDLE)
-                    ) {
-                        _statusDetail.value = null
-                        _sttStatus.value = SttStatus.WAITING_FOR_WIFI
-                    } else if (state.status == DownloadStatus.DOWNLOADING &&
-                        _sttStatus.value == SttStatus.WAITING_FOR_WIFI
-                    ) {
-                        _statusDetail.value = null
-                        _sttStatus.value = SttStatus.DOWNLOADING
+                    when (state.status) {
+                        DownloadStatus.WAITING_FOR_WIFI -> {
+                            if (_sttStatus.value == SttStatus.DOWNLOADING ||
+                                _sttStatus.value == SttStatus.INSTALLING ||
+                                _sttStatus.value == SttStatus.IDLE
+                            ) {
+                                _statusDetail.value = null
+                                _sttStatus.value = SttStatus.WAITING_FOR_WIFI
+                            }
+                        }
+                        DownloadStatus.DOWNLOADING -> {
+                            if (_sttStatus.value == SttStatus.WAITING_FOR_WIFI ||
+                                _sttStatus.value == SttStatus.IDLE ||
+                                _sttStatus.value == SttStatus.DOWNLOADING
+                            ) {
+                                val pct = (state.progress * 100f).toInt().coerceIn(0, 100)
+                                _statusDetail.value = if (pct > 0 || state.totalBytes > 0L) "$pct" else null
+                                _sttStatus.value = SttStatus.DOWNLOADING
+                            }
+                        }
+                        DownloadStatus.INSTALLING -> {
+                            if (_sttStatus.value == SttStatus.WAITING_FOR_WIFI ||
+                                _sttStatus.value == SttStatus.IDLE ||
+                                _sttStatus.value == SttStatus.DOWNLOADING ||
+                                _sttStatus.value == SttStatus.INSTALLING
+                            ) {
+                                _statusDetail.value = null
+                                _sttStatus.value = SttStatus.INSTALLING
+                            }
+                        }
+                        DownloadStatus.INSTALLED -> {
+                            if (_sttStatus.value == SttStatus.DOWNLOADING ||
+                                _sttStatus.value == SttStatus.INSTALLING ||
+                                _sttStatus.value == SttStatus.WAITING_FOR_WIFI
+                            ) {
+                                _statusDetail.value = null
+                                _sttStatus.value = SttStatus.IDLE
+                            }
+                        }
+                        else -> Unit
                     }
                 }
             }
@@ -670,7 +712,7 @@ class SttViewModel @JvmOverloads constructor(
                 _sttStatus.value = newStatus
                 closeStreamingSession(session)
             }
-            SttStatus.DOWNLOADING, SttStatus.WAITING_FOR_WIFI, SttStatus.DECODING -> {
+            SttStatus.DOWNLOADING, SttStatus.INSTALLING, SttStatus.WAITING_FOR_WIFI, SttStatus.DECODING -> {
                 _sttStatus.value = newStatus
                 _isListening.value = false
             }

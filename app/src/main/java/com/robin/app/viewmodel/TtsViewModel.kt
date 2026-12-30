@@ -35,6 +35,7 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
     val chosenTtsEngine = MutableStateFlow("android")
     val currentLanguage = MutableStateFlow("es")
     val uiLanguage = MutableStateFlow("es")
+    private var latestWifiOnly = false
 
     val isPiperGenerating: StateFlow<Boolean> = piperEngine.isGenerating
     val isPiperPlaying: StateFlow<Boolean> = piperEngine.isPlaying
@@ -48,6 +49,7 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _statusLabel = MutableStateFlow("Inactivo")
     val statusLabel: StateFlow<String> = _statusLabel.asStateFlow()
+    private var hasCustomStatus = false
 
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
@@ -75,11 +77,25 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
                 uiLanguage.value = settings.uiLanguage
                 currentLanguage.value = settings.audioLanguage
                 chosenTtsEngine.value = settings.defaultTtsEngine
+                latestWifiOnly = settings.downloadWifiOnly
+                if (!hasCustomStatus) {
+                    _statusLabel.value = if (settings.uiLanguage == "en") "Idle" else "Inactivo"
+                }
             }
         }
 
         checkPiperStatus()
         initPiperObservers()
+    }
+
+    fun refreshModelStates() {
+        val app = getApplication<Application>()
+        val updated = modelStatesMap.value.toMutableMap()
+        listOf(ModelDownloadManager.PIPER_ES, ModelDownloadManager.PIPER_EN).forEach { modelId ->
+            updated[modelId] = ModelDownloadManager.getSnapshotState(app, modelId, latestWifiOnly)
+        }
+        modelStatesMap.value = updated
+        checkPiperStatus()
     }
 
     private fun initPiperObservers() {
@@ -91,10 +107,30 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
                     updated[modelId] = state
                     modelStatesMap.value = updated
                     checkPiperStatus()
-                    if (state.status == DownloadStatus.WAITING_FOR_WIFI) {
-                        _statusLabel.value = if (uiLanguage.value == "en") "Waiting for Wi-Fi" else "Esperando Wi-Fi"
-                    } else if (state.status == DownloadStatus.DOWNLOADING) {
-                        _statusLabel.value = if (uiLanguage.value == "en") "Downloading..." else "Descargando..."
+                    when (state.status) {
+                        DownloadStatus.WAITING_FOR_WIFI -> {
+                            hasCustomStatus = true
+                            _statusLabel.value = ModelDownloadManager.formatDownloadProgressLabel(state, uiLanguage.value)
+                        }
+                        DownloadStatus.DOWNLOADING, DownloadStatus.INSTALLING -> {
+                            hasCustomStatus = true
+                            _statusLabel.value = ModelDownloadManager.formatDownloadProgressLabel(state, uiLanguage.value)
+                        }
+                        DownloadStatus.INSTALLED -> {
+                            if (hasCustomStatus && (
+                                    _statusLabel.value.startsWith("Downloading") ||
+                                    _statusLabel.value.startsWith("Descargando") ||
+                                    _statusLabel.value.startsWith("Installing") ||
+                                    _statusLabel.value.startsWith("Instalando") ||
+                                    _statusLabel.value.startsWith("Waiting") ||
+                                    _statusLabel.value.startsWith("Esperando")
+                                )
+                            ) {
+                                hasCustomStatus = false
+                                _statusLabel.value = if (uiLanguage.value == "en") "Idle" else "Inactivo"
+                            }
+                        }
+                        else -> Unit
                     }
                 }
             }
@@ -152,13 +188,18 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             viewModelScope.launch {
+                hasCustomStatus = true
                 _statusLabel.value = if (uiLanguage.value == "en") "Generating..." else "Generando..."
                 val result = piperEngine.speak(text, lang, _currentTtsSpeechRate.value)
                 result.onSuccess {
                     _statusLabel.value = if (uiLanguage.value == "en") "Playing Piper..." else "Reproduciendo Piper..."
                 }.onFailure { ex ->
-                    _statusLabel.value = "Error Piper"
-                    _errorMessage.value = ex.localizedMessage ?: "Error al sintetizar con Piper"
+                    _statusLabel.value = if (uiLanguage.value == "en") "Piper Error" else "Error Piper"
+                    _errorMessage.value = ex.localizedMessage ?: if (uiLanguage.value == "en") {
+                        "Error synthesizing with Piper"
+                    } else {
+                        "Error al sintetizar con Piper"
+                    }
                 }
             }
             return
@@ -166,8 +207,13 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
 
         val systemTts = tts
         if (systemTts == null || !_ttsInitialized.value) {
-            _statusLabel.value = "TTS no listo"
-            _errorMessage.value = "El motor TTS nativo no está listo."
+            hasCustomStatus = true
+            _statusLabel.value = if (uiLanguage.value == "en") "TTS not ready" else "TTS no listo"
+            _errorMessage.value = if (uiLanguage.value == "en") {
+                "Native TTS engine is not ready."
+            } else {
+                "El motor TTS nativo no está listo."
+            }
             return
         }
 

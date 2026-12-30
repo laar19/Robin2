@@ -5,6 +5,9 @@ import android.content.Context
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.Settings
+import android.util.Log
+import android.view.WindowManager
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.work.WorkInfo
@@ -41,6 +44,7 @@ import kotlin.math.sqrt
 class RealModelsInstrumentedTest {
 
     companion object {
+        private const val TAG = "RobinRealTest"
         private const val MODEL_DOWNLOAD_TIMEOUT_MS = 15L * 60L * 1000L
         private const val POLL_INTERVAL_MS = 1_000L
         private const val SERVICE_TIMEOUT_MS = 8_000L
@@ -49,6 +53,33 @@ class RealModelsInstrumentedTest {
 
         private const val CYCLE_SENTENCE_ES =
             "Mañana vamos a revisar los resultados con calma. La ciudad tiene un puerto muy grande y antiguo."
+    }
+
+    private fun withMainActivityOpen(block: () -> Unit) {
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            scenario.onActivity { activity ->
+                activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            block()
+        } finally {
+            scenario.close()
+        }
+    }
+
+    private fun logResult(
+        testName: String,
+        recognizedText: String,
+        accuracyPercent: Int?,
+        audioDurationSec: Double?,
+        processingTimeMs: Long
+    ) {
+        val accText = if (accuracyPercent != null) "$accuracyPercent%" else "N/A"
+        val durText = if (audioDurationSec != null) "%.2fs".format(audioDurationSec) else "N/A"
+        Log.i(
+            TAG,
+            "[$testName] accuracy=$accText audioDuration=$durText processingTime=${processingTimeMs}ms text=\"$recognizedText\""
+        )
     }
 
     private fun appContext(): Context =
@@ -195,7 +226,8 @@ class RealModelsInstrumentedTest {
     }
 
     @Test
-    fun allCatalogModelsInstallWithMatchingSha256() {
+    fun allCatalogModelsInstallWithMatchingSha256() = withMainActivityOpen {
+        val startMs = System.currentTimeMillis()
         val context = appContext()
         val catalog = ModelDownloadManager.loadCatalog(context)
         assertTrue("Catalog must not be empty", catalog.isNotEmpty())
@@ -227,181 +259,245 @@ class RealModelsInstrumentedTest {
                 }
             }
         }
+        logResult(
+            testName = "allCatalogModelsInstallWithMatchingSha256",
+            recognizedText = "N/A (${catalog.size} models verified)",
+            accuracyPercent = 100,
+            audioDurationSec = null,
+            processingTimeMs = System.currentTimeMillis() - startMs
+        )
     }
 
     @Test
-    fun piperEsAndEnGenerateNonSilentAudioOverOneSecond() = runBlocking {
-        val context = appContext()
-        ensureModelInstalledById(context, ModelDownloadManager.PIPER_ES)
-        ensureModelInstalledById(context, ModelDownloadManager.PIPER_EN)
+    fun piperEsAndEnGenerateNonSilentAudioOverOneSecond() = withMainActivityOpen {
+        runBlocking {
+            val context = appContext()
+            ensureModelInstalledById(context, ModelDownloadManager.PIPER_ES)
+            ensureModelInstalledById(context, ModelDownloadManager.PIPER_EN)
 
-        val piper = PiperEngine(context)
-        try {
-            val esWav = piper.generateWav(
-                text = "Hola, esta es una prueba real de síntesis de voz en español.",
-                language = "es",
-                speechRate = 1.0f
-            ).getOrThrow()
-            val (esSamples, esRate) = WavReader.readWavSamples(esWav)
-            val esDurationSec = esSamples.size.toDouble() / esRate.toDouble()
-            val esRms = computeRms(esSamples)
-            assertTrue("Piper ES duration must be > 1 s (was $esDurationSec s)", esDurationSec > 1.0)
-            assertTrue("Piper ES audio must not be silence (rms=$esRms)", esRms > MIN_AUDIO_RMS)
+            val piper = PiperEngine(context)
+            try {
+                val esStart = System.currentTimeMillis()
+                val esWav = piper.generateWav(
+                    text = "Hola, esta es una prueba real de síntesis de voz en español.",
+                    language = "es",
+                    speechRate = 1.0f
+                ).getOrThrow()
+                val esElapsed = System.currentTimeMillis() - esStart
+                val (esSamples, esRate) = WavReader.readWavSamples(esWav)
+                val esDurationSec = esSamples.size.toDouble() / esRate.toDouble()
+                val esRms = computeRms(esSamples)
+                logResult(
+                    testName = "piperEs",
+                    recognizedText = "N/A (TTS synthesis rms=%.4f)".format(esRms),
+                    accuracyPercent = null,
+                    audioDurationSec = esDurationSec,
+                    processingTimeMs = esElapsed
+                )
+                assertTrue("Piper ES duration must be > 1 s (was $esDurationSec s)", esDurationSec > 1.0)
+                assertTrue("Piper ES audio must not be silence (rms=$esRms)", esRms > MIN_AUDIO_RMS)
 
-            val enWav = piper.generateWav(
-                text = "Hello, this is a real speech synthesis test in English.",
-                language = "en",
-                speechRate = 1.0f
-            ).getOrThrow()
-            val (enSamples, enRate) = WavReader.readWavSamples(enWav)
-            val enDurationSec = enSamples.size.toDouble() / enRate.toDouble()
-            val enRms = computeRms(enSamples)
-            assertTrue("Piper EN duration must be > 1 s (was $enDurationSec s)", enDurationSec > 1.0)
-            assertTrue("Piper EN audio must not be silence (rms=$enRms)", enRms > MIN_AUDIO_RMS)
-        } finally {
-            piper.release()
-        }
-    }
-
-    @Test
-    fun fullCyclePiperEsToWhisperAndVoskRecognizesAtLeast60Percent() = runBlocking {
-        val context = appContext()
-        ensureModelInstalledById(context, ModelDownloadManager.PIPER_ES)
-        ensureModelInstalledById(context, ModelDownloadManager.WHISPER_TINY)
-        ensureModelInstalledById(context, ModelDownloadManager.VOSK)
-
-        val piper = PiperEngine(context)
-        val whisper = WhisperLocalEngine(context)
-        val vosk = VoskEngine(context)
-        val wav16k = File(context.cacheDir, "real_cycle_16k.wav")
-        try {
-            val piperWav = piper.generateWav(CYCLE_SENTENCE_ES, "es", 1.0f).getOrThrow()
-            val (rawSamples, rawRate) = WavReader.readWavSamples(piperWav)
-            val resampled = resampleLinear(rawSamples, rawRate, TARGET_SAMPLE_RATE)
-            writePcm16MonoWav(wav16k, resampled, TARGET_SAMPLE_RATE)
-
-            val whisperText = whisper.transcribe(wav16k, "es").getOrThrow()
-            val whisperRecall = wordRecall(CYCLE_SENTENCE_ES, whisperText)
-            assertTrue(
-                "Whisper local recall must be >= 60% (got ${(whisperRecall * 100).toInt()}%). Text='$whisperText'",
-                whisperRecall >= 0.60
-            )
-
-            val voskText = vosk.transcribe(wav16k, "es").getOrThrow()
-            val voskRecall = wordRecall(CYCLE_SENTENCE_ES, voskText)
-            assertTrue(
-                "Vosk ES recall must be >= 60% (got ${(voskRecall * 100).toInt()}%). Text='$voskText'",
-                voskRecall >= 0.60
-            )
-        } finally {
-            wav16k.delete()
-            vosk.release()
-            whisper.release()
-            piper.release()
-        }
-    }
-
-    @Test
-    fun whisperLocalRecognizesBeginningMiddleAndEndOf70SecondPiperAudio() = runBlocking {
-        val context = appContext()
-        ensureModelInstalledById(context, ModelDownloadManager.PIPER_ES)
-        ensureModelInstalledById(context, ModelDownloadManager.WHISPER_TINY)
-
-        val piper = PiperEngine(context)
-        val whisper = WhisperLocalEngine(context)
-        val longWav = File(context.cacheDir, "real_long_70s_16k.wav")
-        try {
-            val beginSentence = "Inicio de la prueba: el telescopio observa una estrella brillante en la montaña."
-            val middleSentence = "Punto intermedio: el carpintero construye una mesa redonda de madera."
-            val endSentence = "Final de la prueba: el pescador regresa al muelle con su barco azul."
-            val fillers = listOf(
-                "El viento suave cruza el valle verde durante toda la tarde tranquila.",
-                "Las bibliotecas guardan libros antiguos llenos de mapas y relatos.",
-                "Cada mañana la panadería abre temprano con aroma de pan reciente.",
-                "El tren recorre la costa norte pasando por túneles y puentes largos.",
-                "Los estudiantes preparan sus apuntes antes de comenzar la conferencia."
-            )
-
-            fun synth16k(sentence: String): FloatArray {
-                val wav = runBlocking { piper.generateWav(sentence, "es", 1.0f).getOrThrow() }
-                val (s, r) = WavReader.readWavSamples(wav)
-                return resampleLinear(s, r, TARGET_SAMPLE_RATE)
+                val enStart = System.currentTimeMillis()
+                val enWav = piper.generateWav(
+                    text = "Hello, this is a real speech synthesis test in English.",
+                    language = "en",
+                    speechRate = 1.0f
+                ).getOrThrow()
+                val enElapsed = System.currentTimeMillis() - enStart
+                val (enSamples, enRate) = WavReader.readWavSamples(enWav)
+                val enDurationSec = enSamples.size.toDouble() / enRate.toDouble()
+                val enRms = computeRms(enSamples)
+                logResult(
+                    testName = "piperEn",
+                    recognizedText = "N/A (TTS synthesis rms=%.4f)".format(enRms),
+                    accuracyPercent = null,
+                    audioDurationSec = enDurationSec,
+                    processingTimeMs = enElapsed
+                )
+                assertTrue("Piper EN duration must be > 1 s (was $enDurationSec s)", enDurationSec > 1.0)
+                assertTrue("Piper EN audio must not be silence (rms=$enRms)", enRms > MIN_AUDIO_RMS)
+            } finally {
+                piper.release()
             }
+        }
+    }
 
-            val beginAudio = synth16k(beginSentence)
-            val middleAudio = synth16k(middleSentence)
-            val endAudio = synth16k(endSentence)
-            val fillerAudios = fillers.map { synth16k(it) }
-            val pause = FloatArray(TARGET_SAMPLE_RATE / 2) // 0.5 s pause
+    @Test
+    fun fullCyclePiperEsToWhisperAndVoskRecognizesAtLeast60Percent() = withMainActivityOpen {
+        runBlocking {
+            val context = appContext()
+            ensureModelInstalledById(context, ModelDownloadManager.PIPER_ES)
+            ensureModelInstalledById(context, ModelDownloadManager.WHISPER_TINY)
+            ensureModelInstalledById(context, ModelDownloadManager.VOSK)
 
-            val halfTargetSamples = TARGET_SAMPLE_RATE * 30
-            val parts = mutableListOf<FloatArray>()
-            parts.add(beginAudio)
-            parts.add(pause)
+            val piper = PiperEngine(context)
+            val whisper = WhisperLocalEngine(context)
+            val vosk = VoskEngine(context)
+            val wav16k = File(context.cacheDir, "real_cycle_16k.wav")
+            try {
+                val piperWav = piper.generateWav(CYCLE_SENTENCE_ES, "es", 1.0f).getOrThrow()
+                val (rawSamples, rawRate) = WavReader.readWavSamples(piperWav)
+                val resampled = resampleLinear(rawSamples, rawRate, TARGET_SAMPLE_RATE)
+                val audioDurationSec = resampled.size.toDouble() / TARGET_SAMPLE_RATE.toDouble()
+                writePcm16MonoWav(wav16k, resampled, TARGET_SAMPLE_RATE)
 
-            var firstHalfCount = beginAudio.size + pause.size
-            var idx = 0
-            while (firstHalfCount < halfTargetSamples) {
-                val f = fillerAudios[idx % fillerAudios.size]
-                parts.add(f)
+                val whisperStart = System.currentTimeMillis()
+                val whisperText = whisper.transcribe(wav16k, "es").getOrThrow()
+                val whisperElapsed = System.currentTimeMillis() - whisperStart
+                val whisperRecall = wordRecall(CYCLE_SENTENCE_ES, whisperText)
+                val whisperPct = (whisperRecall * 100).toInt()
+                logResult(
+                    testName = "fullCycle_whisperLocal",
+                    recognizedText = whisperText,
+                    accuracyPercent = whisperPct,
+                    audioDurationSec = audioDurationSec,
+                    processingTimeMs = whisperElapsed
+                )
+                assertTrue(
+                    "Whisper local recall must be >= 60% (got $whisperPct%). Text='$whisperText'",
+                    whisperRecall >= 0.60
+                )
+
+                val voskStart = System.currentTimeMillis()
+                val voskText = vosk.transcribe(wav16k, "es").getOrThrow()
+                val voskElapsed = System.currentTimeMillis() - voskStart
+                val voskRecall = wordRecall(CYCLE_SENTENCE_ES, voskText)
+                val voskPct = (voskRecall * 100).toInt()
+                logResult(
+                    testName = "fullCycle_voskEs",
+                    recognizedText = voskText,
+                    accuracyPercent = voskPct,
+                    audioDurationSec = audioDurationSec,
+                    processingTimeMs = voskElapsed
+                )
+                assertTrue(
+                    "Vosk ES recall must be >= 60% (got $voskPct%). Text='$voskText'",
+                    voskRecall >= 0.60
+                )
+            } finally {
+                wav16k.delete()
+                vosk.release()
+                whisper.release()
+                piper.release()
+            }
+        }
+    }
+
+    @Test
+    fun whisperLocalRecognizesBeginningMiddleAndEndOf70SecondPiperAudio() = withMainActivityOpen {
+        runBlocking {
+            val context = appContext()
+            ensureModelInstalledById(context, ModelDownloadManager.PIPER_ES)
+            ensureModelInstalledById(context, ModelDownloadManager.WHISPER_TINY)
+
+            val piper = PiperEngine(context)
+            val whisper = WhisperLocalEngine(context)
+            val longWav = File(context.cacheDir, "real_long_70s_16k.wav")
+            try {
+                val beginSentence = "Inicio de la prueba: el telescopio observa una estrella brillante en la montaña."
+                val middleSentence = "Punto intermedio: el carpintero construye una mesa redonda de madera."
+                val endSentence = "Final de la prueba: el pescador regresa al muelle con su barco azul."
+                val fillers = listOf(
+                    "El viento suave cruza el valle verde durante toda la tarde tranquila.",
+                    "Las bibliotecas guardan libros antiguos llenos de mapas y relatos.",
+                    "Cada mañana la panadería abre temprano con aroma de pan reciente.",
+                    "El tren recorre la costa norte pasando por túneles y puentes largos.",
+                    "Los estudiantes preparan sus apuntes antes de comenzar la conferencia."
+                )
+
+                fun synth16k(sentence: String): FloatArray {
+                    val wav = runBlocking { piper.generateWav(sentence, "es", 1.0f).getOrThrow() }
+                    val (s, r) = WavReader.readWavSamples(wav)
+                    return resampleLinear(s, r, TARGET_SAMPLE_RATE)
+                }
+
+                val beginAudio = synth16k(beginSentence)
+                val middleAudio = synth16k(middleSentence)
+                val endAudio = synth16k(endSentence)
+                val fillerAudios = fillers.map { synth16k(it) }
+                val pause = FloatArray(TARGET_SAMPLE_RATE / 2) // 0.5 s pause
+
+                val halfTargetSamples = TARGET_SAMPLE_RATE * 30
+                val parts = mutableListOf<FloatArray>()
+                parts.add(beginAudio)
                 parts.add(pause)
-                firstHalfCount += f.size + pause.size
-                idx++
-            }
 
-            parts.add(middleAudio)
-            parts.add(pause)
+                var firstHalfCount = beginAudio.size + pause.size
+                var idx = 0
+                while (firstHalfCount < halfTargetSamples) {
+                    val f = fillerAudios[idx % fillerAudios.size]
+                    parts.add(f)
+                    parts.add(pause)
+                    firstHalfCount += f.size + pause.size
+                    idx++
+                }
 
-            var secondHalfCount = middleAudio.size + pause.size
-            while (secondHalfCount < halfTargetSamples) {
-                val f = fillerAudios[idx % fillerAudios.size]
-                parts.add(f)
+                parts.add(middleAudio)
                 parts.add(pause)
-                secondHalfCount += f.size + pause.size
-                idx++
+
+                var secondHalfCount = middleAudio.size + pause.size
+                while (secondHalfCount < halfTargetSamples) {
+                    val f = fillerAudios[idx % fillerAudios.size]
+                    parts.add(f)
+                    parts.add(pause)
+                    secondHalfCount += f.size + pause.size
+                    idx++
+                }
+
+                parts.add(endAudio)
+
+                val totalSamples = parts.sumOf { it.size }
+                val combined = FloatArray(totalSamples)
+                var offset = 0
+                for (p in parts) {
+                    System.arraycopy(p, 0, combined, offset, p.size)
+                    offset += p.size
+                }
+                val durationSec = totalSamples.toDouble() / TARGET_SAMPLE_RATE.toDouble()
+                assertTrue("Long audio must be at least 65 seconds (got $durationSec s)", durationSec >= 65.0)
+
+                writePcm16MonoWav(longWav, combined, TARGET_SAMPLE_RATE)
+                val startMs = System.currentTimeMillis()
+                val text = whisper.transcribe(longWav, "es").getOrThrow()
+                val elapsedMs = System.currentTimeMillis() - startMs
+                val words = normalizeWords(text).toSet()
+
+                val hasBegin = listOf("telescopio", "estrella", "montana").any { it in words }
+                val hasMiddle = listOf("carpintero", "mesa", "madera").any { it in words }
+                val hasEnd = listOf("pescador", "muelle", "barco").any { it in words }
+                val markersPct = (listOf(hasBegin, hasMiddle, hasEnd).count { it } * 100) / 3
+
+                logResult(
+                    testName = "whisperLocal_70sLongAudio",
+                    recognizedText = text,
+                    accuracyPercent = markersPct,
+                    audioDurationSec = durationSec,
+                    processingTimeMs = elapsedMs
+                )
+
+                assertTrue(
+                    "Whisper must recognize words from beginning (telescopio/estrella/montana). Text='$text'",
+                    hasBegin
+                )
+                assertTrue(
+                    "Whisper must recognize words from middle (carpintero/mesa/madera). Text='$text'",
+                    hasMiddle
+                )
+                assertTrue(
+                    "Whisper must recognize words from end (pescador/muelle/barco). Text='$text'",
+                    hasEnd
+                )
+            } finally {
+                longWav.delete()
+                whisper.release()
+                piper.release()
             }
-
-            parts.add(endAudio)
-
-            val totalSamples = parts.sumOf { it.size }
-            val combined = FloatArray(totalSamples)
-            var offset = 0
-            for (p in parts) {
-                System.arraycopy(p, 0, combined, offset, p.size)
-                offset += p.size
-            }
-            val durationSec = totalSamples.toDouble() / TARGET_SAMPLE_RATE.toDouble()
-            assertTrue("Long audio must be at least 65 seconds (got $durationSec s)", durationSec >= 65.0)
-
-            writePcm16MonoWav(longWav, combined, TARGET_SAMPLE_RATE)
-            val text = whisper.transcribe(longWav, "es").getOrThrow()
-            val words = normalizeWords(text).toSet()
-
-            val hasBegin = listOf("telescopio", "estrella", "montana").any { it in words }
-            val hasMiddle = listOf("carpintero", "mesa", "madera").any { it in words }
-            val hasEnd = listOf("pescador", "muelle", "barco").any { it in words }
-
-            assertTrue(
-                "Whisper must recognize words from beginning (telescopio/estrella/montana). Text='$text'",
-                hasBegin
-            )
-            assertTrue(
-                "Whisper must recognize words from middle (carpintero/mesa/madera). Text='$text'",
-                hasMiddle
-            )
-            assertTrue(
-                "Whisper must recognize words from end (pescador/muelle/barco). Text='$text'",
-                hasEnd
-            )
-        } finally {
-            longWav.delete()
-            whisper.release()
-            piper.release()
         }
     }
 
     @Test
-    fun floatingVoiceServiceStartsAndStopsWithoutCrashWhenPermissionGranted() {
+    fun floatingVoiceServiceStartsAndStopsWithoutCrashWhenPermissionGranted() = withMainActivityOpen {
+        val startMs = System.currentTimeMillis()
         val context = appContext()
         grantRecordAudioPermission(context)
         if (!Settings.canDrawOverlays(context)) {
@@ -447,5 +543,12 @@ class RealModelsInstrumentedTest {
             FloatingVoiceService.isServiceRunning
         )
         assertEquals(false, FloatingVoiceService.isServiceRunning)
+        logResult(
+            testName = "floatingVoiceServiceStartsAndStopsWithoutCrashWhenPermissionGranted",
+            recognizedText = "N/A (service lifecycle OK)",
+            accuracyPercent = null,
+            audioDurationSec = null,
+            processingTimeMs = System.currentTimeMillis() - startMs
+        )
     }
 }

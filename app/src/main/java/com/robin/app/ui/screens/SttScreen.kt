@@ -53,6 +53,13 @@ fun SttScreen(
 ) {
     val context = LocalContext.current
     val uiLanguage by viewModel.uiLanguage.collectAsStateWithLifecycle()
+
+    DisposableEffect(viewModel) {
+        onDispose {
+            viewModel.stopRecordingIfActive()
+        }
+    }
+
     val sttStatus by viewModel.sttStatus.collectAsStateWithLifecycle()
     val statusDetail by viewModel.statusDetail.collectAsStateWithLifecycle()
     val statusLabel = remember(sttStatus, statusDetail, uiLanguage) {

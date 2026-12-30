@@ -1,4 +1,5 @@
 import java.net.URI
+import java.security.MessageDigest
 import java.util.Properties
 
 plugins {
@@ -72,11 +73,14 @@ android {
         }
       }
     }
-    create("debugConfig") {
-      storeFile = file("${rootDir}/debug.keystore")
-      storePassword = "android"
-      keyAlias = "androiddebugkey"
-      keyPassword = "android"
+    val customDebugKeystore = file("${rootDir}/debug.keystore")
+    if (customDebugKeystore.exists()) {
+      create("debugConfig") {
+        storeFile = customDebugKeystore
+        storePassword = "android"
+        keyAlias = "androiddebugkey"
+        keyPassword = "android"
+      }
     }
   }
 
@@ -89,7 +93,12 @@ android {
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
-      signingConfig = signingConfigs.getByName("debugConfig")
+      val customDebugKeystore = file("${rootDir}/debug.keystore")
+      signingConfig = if (customDebugKeystore.exists()) {
+        signingConfigs.getByName("debugConfig")
+      } else {
+        signingConfigs.getByName("debug")
+      }
     }
   }
   compileOptions {
@@ -153,17 +162,56 @@ dependencies {
   implementation(libs.androidx.work.runtime.ktx)
   implementation(libs.vosk.android)
   implementation("net.java.dev.jna:jna:5.13.0@aar")
+  val expectedSherpaSha256 = "a8d09d1d32f3eb8520482c6d3d43fae674681c5b050385967c70a3c2c9bf0ee7"
+  fun sha256Hex(target: java.io.File): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    target.inputStream().use { input ->
+      val buffer = ByteArray(64 * 1024)
+      while (true) {
+        val read = input.read(buffer)
+        if (read <= 0) break
+        digest.update(buffer, 0, read)
+      }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+  }
+
   val localSherpaAar = file("libs/sherpa-onnx-2.0.1.aar")
   val buildSherpaAar = layout.buildDirectory.file("sherpa-libs/sherpa-onnx-2.0.1.aar").get().asFile
   val sherpaAarFile = if (localSherpaAar.exists()) localSherpaAar else buildSherpaAar
   if (!sherpaAarFile.exists()) {
     sherpaAarFile.parentFile.mkdirs()
     val tmpFile = File(sherpaAarFile.parentFile, "sherpa-onnx-2.0.1.aar.tmp")
-    URI("https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-2.0.1.aar")
-      .toURL().openStream().use { input ->
-        tmpFile.outputStream().use { output -> input.copyTo(output) }
+    try {
+      URI("https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-2.0.1.aar")
+        .toURL().openStream().use { input ->
+          tmpFile.outputStream().use { output -> input.copyTo(output) }
+        }
+      val actualSha256 = sha256Hex(tmpFile)
+      if (!actualSha256.equals(expectedSherpaSha256, ignoreCase = true)) {
+        tmpFile.delete()
+        throw org.gradle.api.GradleException(
+          "SHA-256 inválido para sherpa-onnx-2.0.1.aar descargado. Esperado: $expectedSherpaSha256, obtenido: $actualSha256."
+        )
       }
-    tmpFile.renameTo(sherpaAarFile)
+      if (!tmpFile.renameTo(sherpaAarFile)) {
+        tmpFile.copyTo(sherpaAarFile, overwrite = true)
+        tmpFile.delete()
+      }
+    } catch (e: Exception) {
+      tmpFile.delete()
+      throw e
+    }
+  } else {
+    val actualSha256 = sha256Hex(sherpaAarFile)
+    if (!actualSha256.equals(expectedSherpaSha256, ignoreCase = true)) {
+      if (sherpaAarFile == buildSherpaAar) {
+        sherpaAarFile.delete()
+      }
+      throw org.gradle.api.GradleException(
+        "SHA-256 inválido para ${sherpaAarFile.path}. Esperado: $expectedSherpaSha256, obtenido: $actualSha256."
+      )
+    }
   }
   implementation(files(sherpaAarFile))
   implementation(libs.commons.compress)

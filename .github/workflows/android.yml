@@ -42,6 +42,15 @@ jobs:
               https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-2.0.1.aar
           fi
 
+      - name: Verify sherpa-onnx AAR SHA-256
+        run: |
+          EXPECTED="a8d09d1d32f3eb8520482c6d3d43fae674681c5b050385967c70a3c2c9bf0ee7"
+          if ! echo "$EXPECTED  app/libs/sherpa-onnx-2.0.1.aar" | sha256sum -c -; then
+            echo "ERROR: SHA-256 mismatch for app/libs/sherpa-onnx-2.0.1.aar" >&2
+            rm -f app/libs/sherpa-onnx-2.0.1.aar
+            exit 1
+          fi
+
       - name: Set up Gradle & Cache
         uses: gradle/actions/setup-gradle@v4
 

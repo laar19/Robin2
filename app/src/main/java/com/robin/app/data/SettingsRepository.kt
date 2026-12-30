@@ -115,7 +115,7 @@ open class SettingsRepository(private val context: Context) {
         context.settingsDataStore.edit { it[KEY_MAX_HISTORY_ITEMS] = limit }
     }
 
-    suspend fun setDefaultSttEngine(engine: String) {
+    open suspend fun setDefaultSttEngine(engine: String) {
         context.settingsDataStore.edit { it[KEY_DEFAULT_STT_ENGINE] = engine }
     }
 

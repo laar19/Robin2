@@ -52,7 +52,11 @@ class SttViewModel @JvmOverloads constructor(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clock: () -> Long = { System.currentTimeMillis() },
     observeCatalogUpdates: Boolean = true,
-    containerOverride: com.robin.app.AppContainer? = null
+    containerOverride: com.robin.app.AppContainer? = null,
+    whisperLocalEngineOverride: SttEngine? = null,
+    whisperApiEngineOverride: SttEngine? = null,
+    geminiSttEngineOverride: SttEngine? = null,
+    settingsRepoOverride: com.robin.app.data.SettingsRepository? = null
 ) : AndroidViewModel(application) {
 
     private val TAG = "SttViewModel"
@@ -60,15 +64,15 @@ class SttViewModel @JvmOverloads constructor(
     private val container = containerOverride ?: (application as RobinApplication).container
     private val repository: TranscriptionRepository = repositoryOverride ?: container.transcriptionRepository
     private val speechManager: SpeechManager = container.speechManager
-    private val settingsRepo = container.settingsRepository
+    private val settingsRepo = settingsRepoOverride ?: container.settingsRepository
     private val secureStorage = container.secureStorage
 
     // Engines
     val voskEngine: SttEngine = voskEngineOverride ?: container.voskEngine
-    val whisperLocalEngine: WhisperLocalEngine = container.whisperLocalEngine
+    val whisperLocalEngine: SttEngine = whisperLocalEngineOverride ?: container.whisperLocalEngine
     val androidSttEngine: SttEngine = androidSttEngineOverride ?: container.androidSttEngine
-    val whisperApiEngine: WhisperApiEngine = container.whisperApiEngine
-    val geminiSttEngine: GeminiSttEngine = container.geminiSttEngine
+    val whisperApiEngine: SttEngine = whisperApiEngineOverride ?: container.whisperApiEngine
+    val geminiSttEngine: SttEngine = geminiSttEngineOverride ?: container.geminiSttEngine
 
     val audioRecorder: AudioCaptureController = audioCaptureOverride ?: AudioRecorder(application)
     val rmsLevel: StateFlow<Float> = audioRecorder.rmsLevel
@@ -116,12 +120,22 @@ class SttViewModel @JvmOverloads constructor(
 
     private var fileTranscriptionJob: Job? = null
 
+    private data class RecordingSession(
+        val id: Long,
+        val engine: SttEngine,
+        val language: String,
+        val startMs: Long,
+        var isRecording: Boolean = true,
+        var isFinished: Boolean = false,
+        var stoppedDurationSecs: Long? = null,
+        var resultSaved: Boolean = false,
+        var releaseOnFinish: Boolean = false,
+        var streamingWavFile: File? = null
+    )
+
     private val sessionLock = Any()
     private var activeSessionId: Long = 0L
-    private var activeSessionStartMs: Long = 0L
-    private var stoppedSessionDurationSecs: Long? = null
-    private var sessionResultSaved: Boolean = false
-    private var activeStreamingWavFile: File? = null
+    private var activeSession: RecordingSession? = null
 
     private val enginesMap: Map<String, SttEngine> by lazy {
         mapOf(
@@ -133,12 +147,26 @@ class SttViewModel @JvmOverloads constructor(
         )
     }
 
+    private val engineSelectionLock = Any()
+    private var pendingEngineSelection: String? = null
+
     init {
         viewModelScope.launch {
             settingsRepo.userSettingsFlow.collect { settings ->
                 uiLanguage.value = settings.uiLanguage
                 currentLanguage.value = settings.audioLanguage
-                chosenEngine.value = settings.defaultSttEngine
+                val engineToApply = synchronized(engineSelectionLock) {
+                    val pending = pendingEngineSelection
+                    if (pending == null) {
+                        settings.defaultSttEngine
+                    } else if (settings.defaultSttEngine == pending) {
+                        pendingEngineSelection = null
+                        settings.defaultSttEngine
+                    } else {
+                        pending
+                    }
+                }
+                chosenEngine.value = engineToApply
             }
         }
 
@@ -169,18 +197,41 @@ class SttViewModel @JvmOverloads constructor(
     }
 
     fun setChosenEngine(newEngineKey: String) {
-        if (chosenEngine.value == "vosk" && newEngineKey != "vosk") {
-            voskEngine.release()
+        val previousKey = chosenEngine.value
+        if (previousKey != newEngineKey) {
+            val sessionToStop = synchronized(sessionLock) {
+                val s = activeSession
+                if (s != null && !s.isFinished && s.engine.id != newEngineKey) {
+                    s.releaseOnFinish = true
+                    if (s.isRecording) s else null
+                } else {
+                    null
+                }
+            }
+            if (sessionToStop != null) {
+                stopRecording()
+            }
+            releaseEngineIfUnused(previousKey)
         }
-        if (chosenEngine.value == "whisper_cpp" && newEngineKey != "whisper_cpp") {
-            whisperLocalEngine.release()
-        }
-        if (chosenEngine.value == "android_stt" && newEngineKey != "android_stt") {
-            androidSttEngine.release()
+        synchronized(engineSelectionLock) {
+            pendingEngineSelection = newEngineKey
         }
         chosenEngine.value = newEngineKey
         viewModelScope.launch {
             settingsRepo.setDefaultSttEngine(newEngineKey)
+        }
+    }
+
+    private fun releaseEngineIfUnused(engineKey: String) {
+        val inUse = synchronized(sessionLock) {
+            val s = activeSession
+            s != null && !s.isFinished && s.engine.id == engineKey
+        }
+        if (inUse) return
+        when (engineKey) {
+            "vosk" -> voskEngine.release()
+            "whisper_cpp" -> whisperLocalEngine.release()
+            "android_stt" -> androidSttEngine.release()
         }
     }
 
@@ -264,12 +315,25 @@ class SttViewModel @JvmOverloads constructor(
             return
         }
 
-        val mySessionId = synchronized(sessionLock) {
-            activeSessionId++
-            activeSessionStartMs = clock()
-            stoppedSessionDurationSecs = null
-            sessionResultSaved = false
-            activeSessionId
+        val session = synchronized(sessionLock) {
+            val prev = activeSession
+            if (prev != null && !prev.isFinished && prev.isRecording) {
+                // Should not normally happen from UI, but never leak an open microphone
+                prev.isRecording = false
+                prev.isFinished = true
+                prev.releaseOnFinish = prev.engine.id != engine.id
+                audioRecorder.pcmCallback = null
+                audioRecorder.cancel()
+            }
+            val newSession = RecordingSession(
+                id = ++activeSessionId,
+                engine = engine,
+                language = lang,
+                startMs = clock(),
+                isRecording = true
+            )
+            activeSession = newSession
+            newSession
         }
 
         // Clear any text/error from prior sessions before subscribing or listening
@@ -279,46 +343,48 @@ class SttViewModel @JvmOverloads constructor(
         _sttStatus.value = SttStatus.LISTENING
         _isListening.value = true
 
-        if (engine.supportsStreaming()) {
-            engine.startStreaming(
+        if (session.engine.supportsStreaming()) {
+            session.engine.startStreaming(
                 context = app,
-                lang = lang,
+                lang = session.language,
                 onPartialResult = { partial ->
-                    if (isActiveSession(mySessionId) && partial.isNotBlank()) {
+                    if (isActiveSession(session.id) && partial.isNotBlank()) {
                         _liveTranscript.value = partial
                     }
                 },
                 onFinalResult = { text ->
-                    handleStreamingFinalResult(mySessionId, engine, text)
+                    handleStreamingFinalResult(session, text)
                 },
                 onError = { errorMsg ->
-                    handleStreamingError(mySessionId, errorMsg)
+                    handleStreamingError(session, errorMsg)
                 },
                 onStatusChanged = { newStatus ->
-                    handleStreamingStatus(mySessionId, newStatus)
+                    handleStreamingStatus(session.id, newStatus)
                 }
             )
         }
 
         // Only open AudioRecorder when the selected engine needs raw PCM or a WAV file (e.g. Vosk, Whisper, Gemini).
         // Android STT opens its own SpeechRecognizer audio stream and MUST NOT compete with AudioRecorder.
-        activeStreamingWavFile = null
-        if (engine.requiresAudioRecorder()) {
-            audioRecorder.pcmCallback = if (engine.supportsStreaming()) {
-                { buf, read -> engine.onPcmBuffer(buf, read) }
+        if (session.engine.requiresAudioRecorder()) {
+            audioRecorder.pcmCallback = if (session.engine.supportsStreaming()) {
+                { buf, read -> session.engine.onPcmBuffer(buf, read) }
             } else {
                 null
             }
             val startRes = audioRecorder.start()
             if (startRes.isSuccess) {
-                if (engine.supportsStreaming()) {
-                    activeStreamingWavFile = startRes.getOrNull()
+                if (session.engine.supportsStreaming()) {
+                    synchronized(sessionLock) {
+                        session.streamingWavFile = startRes.getOrNull()
+                    }
                 }
             } else {
-                if (engine.supportsStreaming()) {
-                    engine.release()
-                }
                 audioRecorder.pcmCallback = null
+                finishSession(session, releaseIfDeferred = false)
+                if (session.engine.supportsStreaming()) {
+                    session.engine.release()
+                }
                 _isListening.value = false
                 _sttStatus.value = SttStatus.ERROR
                 _matchError.value = startRes.exceptionOrNull()?.localizedMessage
@@ -329,19 +395,31 @@ class SttViewModel @JvmOverloads constructor(
         }
     }
 
+    fun stopRecordingIfActive() {
+        val hasRecording = synchronized(sessionLock) {
+            activeSession?.isRecording == true
+        }
+        if (hasRecording) {
+            stopRecording()
+        }
+    }
+
     fun stopRecording() {
-        val engine = getActiveSttEngine()
-        val lang = currentLanguage.value
-        val capturedDurationSecs = synchronized(sessionLock) {
-            val computed = if (activeSessionStartMs > 0L) {
-                ((clock() - activeSessionStartMs) / 1000L).coerceAtLeast(1L)
+        val (session, capturedDurationSecs) = synchronized(sessionLock) {
+            val s = activeSession
+            if (s == null || !s.isRecording) return
+            s.isRecording = false
+            val computed = if (s.startMs > 0L) {
+                ((clock() - s.startMs) / 1000L).coerceAtLeast(1L)
             } else {
                 1L
             }
-            stoppedSessionDurationSecs = computed
-            computed
+            s.stoppedDurationSecs = computed
+            s to computed
         }
-        val mySessionId = synchronized(sessionLock) { activeSessionId }
+
+        val engine = session.engine
+        val lang = session.language
 
         _isListening.value = false
 
@@ -349,7 +427,9 @@ class SttViewModel @JvmOverloads constructor(
             if (engine.requiresAudioRecorder()) {
                 val stoppedFile = audioRecorder.stop()
                 if (stoppedFile != null) {
-                    activeStreamingWavFile = stoppedFile
+                    synchronized(sessionLock) {
+                        session.streamingWavFile = stoppedFile
+                    }
                 }
                 audioRecorder.pcmCallback = null
             }
@@ -366,85 +446,112 @@ class SttViewModel @JvmOverloads constructor(
                 } else {
                     "No se pudo obtener archivo de grabación."
                 }
+                finishSession(session)
                 return
             }
             val app = getApplication<Application>()
             _statusDetail.value = null
             _sttStatus.value = SttStatus.TRANSCRIBING
             viewModelScope.launch(ioDispatcher) {
-                val result = engine.transcribe(recordedFile, lang)
-                result.onSuccess { text ->
-                    val cleaned = text.trim()
-                    if (cleaned.isNotEmpty()) {
-                        val canSave = synchronized(sessionLock) {
-                            if (mySessionId == activeSessionId && !sessionResultSaved) {
-                                sessionResultSaved = true
-                                true
-                            } else {
-                                false
+                try {
+                    val result = engine.transcribe(recordedFile, lang)
+                    result.onSuccess { text ->
+                        val cleaned = text.trim()
+                        if (cleaned.isNotEmpty()) {
+                            val canSave = synchronized(sessionLock) {
+                                if (!session.resultSaved) {
+                                    session.resultSaved = true
+                                    true
+                                } else {
+                                    false
+                                }
                             }
+                            if (canSave) {
+                                saveTranscription(
+                                    cleaned,
+                                    engine.displayName,
+                                    capturedDurationSecs,
+                                    source = "app",
+                                    language = lang
+                                )
+                            }
+                            _liveTranscript.value = cleaned
+                            _lastResultEngineName.value = engine.displayName
+                            _matchError.value = null
+                            val previousPending = _pendingRetry.value?.file
+                            RecordingsCleanup.deleteTranscribedWavIfManaged(app.cacheDir, recordedFile, previousPending)
+                            _sttStatus.value = SttStatus.IDLE
+                        } else {
+                            _matchError.value = formatEmptyResponseError(engine.id)
+                            _sttStatus.value = SttStatus.NO_SPEECH
+                            RecordingsCleanup.deleteTranscribedWavIfManaged(app.cacheDir, recordedFile, _pendingRetry.value?.file)
                         }
-                        if (canSave) {
-                            saveTranscription(cleaned, engine.displayName, capturedDurationSecs, source = "app")
+                    }.onFailure { ex ->
+                        _matchError.value = formatEngineError(ex)
+                        _sttStatus.value = if (ex is WhisperApiException.EmptyResponse || ex is GeminiApiException.EmptyResponse) {
+                            SttStatus.NO_SPEECH
+                        } else {
+                            SttStatus.ERROR
                         }
-                        _liveTranscript.value = cleaned
-                        _lastResultEngineName.value = engine.displayName
-                        _matchError.value = null
-                        val previousPending = _pendingRetry.value?.file
-                        RecordingsCleanup.deleteTranscribedWavIfManaged(app.cacheDir, recordedFile, previousPending)
-                        _sttStatus.value = SttStatus.IDLE
-                    } else {
-                        _matchError.value = formatEmptyResponseError(engine.id)
-                        _sttStatus.value = SttStatus.NO_SPEECH
-                        RecordingsCleanup.deleteTranscribedWavIfManaged(app.cacheDir, recordedFile, _pendingRetry.value?.file)
+                        if (engine.id == "whisper_api" || engine.id == "gemini_cloud") {
+                            _pendingRetry.value = PendingAudioRetry(
+                                file = recordedFile,
+                                durationSecs = capturedDurationSecs,
+                                language = lang,
+                                engineId = engine.id
+                            )
+                        } else {
+                            RecordingsCleanup.deleteTranscribedWavIfManaged(app.cacheDir, recordedFile, _pendingRetry.value?.file)
+                        }
                     }
-                }.onFailure { ex ->
-                    _matchError.value = formatEngineError(ex)
-                    _sttStatus.value = if (ex is WhisperApiException.EmptyResponse || ex is GeminiApiException.EmptyResponse) {
-                        SttStatus.NO_SPEECH
-                    } else {
-                        SttStatus.ERROR
-                    }
-                    if (engine.id == "whisper_api" || engine.id == "gemini_cloud") {
-                        _pendingRetry.value = PendingAudioRetry(
-                            file = recordedFile,
-                            durationSecs = capturedDurationSecs,
-                            language = lang,
-                            engineId = engine.id
-                        )
-                    } else {
-                        RecordingsCleanup.deleteTranscribedWavIfManaged(app.cacheDir, recordedFile, _pendingRetry.value?.file)
-                    }
+                } finally {
+                    finishSession(session)
                 }
             }
         }
     }
 
-    private fun isActiveSession(sessionId: Long): Boolean {
-        return synchronized(sessionLock) { sessionId == activeSessionId }
+    private fun finishSession(session: RecordingSession, releaseIfDeferred: Boolean = true) {
+        val shouldRelease = synchronized(sessionLock) {
+            if (session.isFinished) return
+            session.isFinished = true
+            session.isRecording = false
+            if (activeSession === session) {
+                activeSession = null
+            }
+            releaseIfDeferred && session.releaseOnFinish
+        }
+        if (shouldRelease) {
+            session.engine.release()
+        }
     }
 
-    private fun handleStreamingFinalResult(sessionId: Long, engine: SttEngine, rawText: String) {
+    private fun isActiveSession(sessionId: Long): Boolean {
+        return synchronized(sessionLock) { activeSession?.id == sessionId }
+    }
+
+    private fun handleStreamingFinalResult(session: RecordingSession, rawText: String) {
         val cleaned = rawText.trim()
         var durationToSave: Long? = null
+        val streamingFile: File?
 
         synchronized(sessionLock) {
-            if (sessionId != activeSessionId) return
-            if (cleaned.isNotEmpty() && !sessionResultSaved) {
-                sessionResultSaved = true
-                durationToSave = stoppedSessionDurationSecs ?: if (activeSessionStartMs > 0L) {
-                    ((clock() - activeSessionStartMs) / 1000L).coerceAtLeast(1L)
+            if (session.isFinished) return
+            if (cleaned.isNotEmpty() && !session.resultSaved) {
+                session.resultSaved = true
+                durationToSave = session.stoppedDurationSecs ?: if (session.startMs > 0L) {
+                    ((clock() - session.startMs) / 1000L).coerceAtLeast(1L)
                 } else {
                     1L
                 }
             }
+            streamingFile = session.streamingWavFile
+            session.streamingWavFile = null
         }
 
         _isListening.value = false
         _statusDetail.value = null
 
-        val streamingFile = activeStreamingWavFile
-        activeStreamingWavFile = null
         if (streamingFile != null) {
             RecordingsCleanup.deleteTranscribedWavIfManaged(
                 getApplication<Application>().cacheDir,
@@ -455,21 +562,32 @@ class SttViewModel @JvmOverloads constructor(
 
         if (cleaned.isNotEmpty()) {
             _liveTranscript.value = cleaned
-            _lastResultEngineName.value = engine.displayName
+            _lastResultEngineName.value = session.engine.displayName
             _matchError.value = null
             _sttStatus.value = SttStatus.IDLE
             durationToSave?.let { secs ->
-                saveTranscription(cleaned, engine.displayName, secs, source = "app")
+                saveTranscription(
+                    cleaned,
+                    session.engine.displayName,
+                    secs,
+                    source = "app",
+                    language = session.language
+                )
             }
         } else {
             _sttStatus.value = SttStatus.IDLE
         }
+
+        finishSession(session)
     }
 
-    private fun handleStreamingError(sessionId: Long, errorMsg: String) {
-        if (!isActiveSession(sessionId)) return
-        val streamingFile = activeStreamingWavFile
-        activeStreamingWavFile = null
+    private fun handleStreamingError(session: RecordingSession, errorMsg: String) {
+        val streamingFile = synchronized(sessionLock) {
+            if (session.isFinished) return
+            val f = session.streamingWavFile
+            session.streamingWavFile = null
+            f
+        }
         if (streamingFile != null) {
             RecordingsCleanup.deleteTranscribedWavIfManaged(
                 getApplication<Application>().cacheDir,
@@ -481,6 +599,7 @@ class SttViewModel @JvmOverloads constructor(
         _statusDetail.value = null
         _sttStatus.value = SttStatus.ERROR
         _matchError.value = errorMsg
+        finishSession(session)
     }
 
     private fun handleStreamingStatus(sessionId: Long, newStatus: SttStatus) {
@@ -710,7 +829,13 @@ class SttViewModel @JvmOverloads constructor(
         _sttStatus.value = SttStatus.CANCELLED
     }
 
-    private fun saveTranscription(text: String, engineStr: String, durationSecs: Long, source: String) {
+    private fun saveTranscription(
+        text: String,
+        engineStr: String,
+        durationSecs: Long,
+        source: String,
+        language: String = currentLanguage.value
+    ) {
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return
         viewModelScope.launch(ioDispatcher) {
@@ -720,7 +845,7 @@ class SttViewModel @JvmOverloads constructor(
                 durationSecs = durationSecs,
                 timestamp = clock(),
                 source = source,
-                language = currentLanguage.value
+                language = language
             )
             repository.insert(item)
         }
@@ -728,12 +853,18 @@ class SttViewModel @JvmOverloads constructor(
 
     fun isSpeechOnDevice(): Boolean = speechManager.isOnDevice
 
-    override fun onCleared() {
+    public override fun onCleared() {
         super.onCleared()
+        synchronized(sessionLock) {
+            activeSession?.isRecording = false
+            activeSession?.isFinished = true
+            activeSession = null
+        }
+        audioRecorder.pcmCallback = null
+        audioRecorder.cancel()
         voskEngine.release()
         whisperLocalEngine.release()
         androidSttEngine.release()
         speechManager.destroy()
-        audioRecorder.cancel()
     }
 }

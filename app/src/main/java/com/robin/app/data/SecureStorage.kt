@@ -99,7 +99,7 @@ class SecureStorage internal constructor(
             val combined = "$ivBase64$DELIMITER$cipherBase64"
             sharedPreferences.edit().putString(key, combined).apply()
         } catch (e: Exception) {
-            Log.e(TAG, "Error encrypting value for key: $key", e)
+            Log.e(TAG, "Error encrypting value in SecureStorage", e)
         }
     }
 
@@ -123,7 +123,7 @@ class SecureStorage internal constructor(
             val decryptedBytes = cipher.doFinal(cipherBytes)
             String(decryptedBytes, Charsets.UTF_8)
         } catch (e: Exception) {
-            Log.e(TAG, "Error decrypting value for key: $key", e)
+            Log.e(TAG, "Error decrypting value in SecureStorage", e)
             defaultValue
         }
     }

@@ -1,7 +1,11 @@
 package com.robin.app
 
 import android.app.Application
+import android.content.Intent
+import android.provider.Settings
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
@@ -24,16 +28,19 @@ import androidx.test.core.app.ApplicationProvider
 import com.robin.app.speech.ModelDownloadManager
 import com.robin.app.ui.screens.SettingsScreen
 import com.robin.app.ui.screens.SttScreen
+import com.robin.app.ui.screens.SystemAccessScreen
 import com.robin.app.ui.theme.MyApplicationTheme
 import com.robin.app.viewmodel.HistoryViewModel
 import com.robin.app.viewmodel.SettingsViewModel
 import com.robin.app.viewmodel.SttViewModel
 import com.robin.app.viewmodel.TtsViewModel
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
 
@@ -189,5 +196,74 @@ class RobinComposeUiTest {
             marker.delete()
             whisperDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun testAccessibilityConsentDialogCancelDoesNotLaunchSettings() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val settingsViewModel = SettingsViewModel(app)
+        shadowOf(app).clearNextStartedActivities()
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                SystemAccessScreen(
+                    settingsViewModel = settingsViewModel,
+                    onNavigateToSettings = {}
+                )
+            }
+        }
+
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("accessibility_settings_button")
+            .performScrollTo()
+            .performClick()
+        composeTestRule.waitForIdle()
+
+        // Consent dialog appears
+        composeTestRule.onNodeWithTag("accessibility_consent_cancel")
+            .assertIsDisplayed()
+            .performClick()
+        composeTestRule.waitForIdle()
+
+        // Dialog dismissed and no accessibility settings intent was launched
+        composeTestRule.onNodeWithTag("accessibility_consent_cancel").assertDoesNotExist()
+        val started: Intent? = shadowOf(app).nextStartedActivity
+        assertNull("Canceling consent dialog must not open ${Settings.ACTION_ACCESSIBILITY_SETTINGS}", started)
+    }
+
+    @Test
+    fun testImportMediaButtonReachableAndAboveBottomBarAt320x568dp() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val sttViewModel = SttViewModel(app)
+        val ttsViewModel = TtsViewModel(app)
+        val historyViewModel = HistoryViewModel(app)
+        val settingsViewModel = SettingsViewModel(app)
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                Box(modifier = Modifier.size(width = 320.dp, height = 568.dp)) {
+                    RobinAppNavigation(
+                        sttViewModel = sttViewModel,
+                        ttsViewModel = ttsViewModel,
+                        historyViewModel = historyViewModel,
+                        settingsViewModel = settingsViewModel
+                    )
+                }
+            }
+        }
+
+        composeTestRule.waitForIdle()
+
+        val importButton = composeTestRule.onNodeWithTag("import_media_button")
+        importButton.performScrollTo()
+        importButton.assertIsDisplayed()
+
+        val importBounds = importButton.getBoundsInRoot()
+        val navBarBounds = composeTestRule.onNodeWithTag("bottom_nav_bar").getBoundsInRoot()
+        assertTrue(
+            "Import Media button bottom (${importBounds.bottom}) must be above Bottom NavigationBar top (${navBarBounds.top})",
+            importBounds.bottom <= navBarBounds.top + 0.5.dp
+        )
     }
 }

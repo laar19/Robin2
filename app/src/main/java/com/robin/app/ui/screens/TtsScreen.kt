@@ -18,6 +18,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.robin.app.MainActivity.RobinTranslations
+import com.robin.app.speech.DownloadStatus
+import com.robin.app.speech.ModelDownloadManager
 import com.robin.app.ui.components.RobinHeaderSection
 import com.robin.app.ui.components.TextStyleWithSafeSize
 import com.robin.app.ui.components.verticalScrollAndCompactLayout
@@ -34,6 +36,9 @@ fun TtsScreen(
     val speechRate by viewModel.currentTtsSpeechRate.collectAsStateWithLifecycle()
     val pitch by viewModel.currentTtsPitch.collectAsStateWithLifecycle()
     val isPiperDownloaded by viewModel.isPiperDownloaded.collectAsStateWithLifecycle()
+    val modelStatesMap by viewModel.modelStatesMap.collectAsStateWithLifecycle()
+    val piperState = modelStatesMap[ModelDownloadManager.PIPER_ES]?.status
+        ?: modelStatesMap[ModelDownloadManager.PIPER_EN]?.status
     val uiLanguage by viewModel.uiLanguage.collectAsStateWithLifecycle()
     val statusLabel by viewModel.statusLabel.collectAsStateWithLifecycle()
 
@@ -114,7 +119,17 @@ fun TtsScreen(
                             ),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("Piper TTS (Neural)", style = TextStyleWithSafeSize())
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text("Piper TTS (Neural)", style = TextStyleWithSafeSize())
+                                if (!isPiperDownloaded) {
+                                    val subLabel = when (piperState) {
+                                        DownloadStatus.WAITING_FOR_WIFI -> if (uiLanguage == "en") "Waiting for Wi-Fi" else "Esperando Wi-Fi"
+                                        DownloadStatus.DOWNLOADING -> if (uiLanguage == "en") "Downloading..." else "Descargando..."
+                                        else -> if (uiLanguage == "en") "not downloaded" else "sin descargar"
+                                    }
+                                    Text(subLabel, fontSize = 10.sp)
+                                }
+                            }
                         }
                     }
                 }
@@ -135,11 +150,25 @@ fun TtsScreen(
                     ) {
                         Icon(imageVector = Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(24.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Falta modelo de Piper", style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
-                            Text("Descarga la voz neuronal para usar Piper sin conexión.", style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                if (uiLanguage == "en") "Piper model missing" else "Falta modelo de Piper",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                            )
+                            Text(
+                                when (piperState) {
+                                    DownloadStatus.WAITING_FOR_WIFI -> if (uiLanguage == "en") "Waiting for Wi-Fi to start download." else "Esperando Wi-Fi para iniciar la descarga."
+                                    else -> if (uiLanguage == "en") "Download the neural voice to use Piper offline." else "Descarga la voz neuronal para usar Piper sin conexión."
+                                },
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        val btnLabel = when (piperState) {
+                            DownloadStatus.WAITING_FOR_WIFI -> if (uiLanguage == "en") "Waiting for Wi-Fi" else "Esperando Wi-Fi"
+                            DownloadStatus.DOWNLOADING -> if (uiLanguage == "en") "Downloading..." else "Descargando..."
+                            else -> if (uiLanguage == "en") "Download" else "Descargar"
                         }
                         Button(onClick = { viewModel.downloadPiperModel("piper_es") }) {
-                            Text("Descargar", fontSize = 10.sp)
+                            Text(btnLabel, fontSize = 10.sp)
                         }
                     }
                 }

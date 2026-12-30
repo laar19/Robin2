@@ -13,6 +13,7 @@ import com.robin.app.data.RobinUserSettings
 import com.robin.app.data.SecureStorage
 import com.robin.app.data.SettingsRepository
 import com.robin.app.speech.ModelDownloadManager
+import com.robin.app.speech.ModelState
 import com.robin.app.speech.SpeechModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -43,6 +44,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     // Models catalog
     val speechModels = MutableStateFlow<List<SpeechModel>>(emptyList())
+    val modelStatesMap = MutableStateFlow<Map<String, ModelState>>(emptyMap())
     val totalModelsStorageBytes = MutableStateFlow(0L)
 
     init {
@@ -52,6 +54,21 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
         speechModels.value = ModelDownloadManager.loadCatalog(application)
         totalModelsStorageBytes.value = ModelDownloadManager.getTotalModelsStorageBytes(application)
+        initModelObservers()
+    }
+
+    private fun initModelObservers() {
+        val app = getApplication<Application>()
+        speechModels.value.forEach { model ->
+            viewModelScope.launch {
+                ModelDownloadManager.getModelStateFlow(app, model.id, settingsRepo).collect { state ->
+                    val updated = modelStatesMap.value.toMutableMap()
+                    updated[model.id] = state
+                    modelStatesMap.value = updated
+                    totalModelsStorageBytes.value = ModelDownloadManager.getTotalModelsStorageBytes(app)
+                }
+            }
+        }
     }
 
     fun setUiLanguage(lang: String) {
@@ -122,8 +139,9 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun downloadModel(modelId: String) {
-        val wifiOnly = userSettings.value.downloadWifiOnly
-        ModelDownloadManager.downloadModel(getApplication(), modelId, wifiOnly)
+        viewModelScope.launch {
+            ModelDownloadManager.enqueueDownloadRespectingSettings(getApplication(), modelId, settingsRepo)
+        }
     }
 
     fun cancelDownload(modelId: String) {

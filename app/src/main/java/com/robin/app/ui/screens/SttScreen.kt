@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.robin.app.MainActivity.RobinTranslations
+import com.robin.app.speech.DownloadStatus
 import com.robin.app.speech.SttStatus
 import com.robin.app.ui.components.CleanPulsatingSoundwaves
 import com.robin.app.ui.components.EngineListItem
@@ -186,6 +187,7 @@ fun SttScreen(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .weight(1f)
                 .verticalScrollAndCompactLayout(),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
@@ -274,6 +276,7 @@ fun SttScreen(
 
                         // Vosk
                         val voskModelId = if (currentLanguage == "en") "vosk_en" else "vosk_es"
+                        val voskState = modelStatesMap[voskModelId]?.status
                         val isVoskInstalled = isVoskDownloaded
                         if (isVoskInstalled) {
                             Button(
@@ -286,17 +289,27 @@ fun SttScreen(
                                 Text("Vosk STT (Offline)", style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold))
                             }
                         } else {
+                            val voskBtnLabel = when (voskState) {
+                                DownloadStatus.WAITING_FOR_WIFI -> if (uiLanguage == "en") "Waiting for Wi-Fi" else "Esperando Wi-Fi"
+                                DownloadStatus.DOWNLOADING -> if (uiLanguage == "en") "Downloading..." else "Descargando..."
+                                else -> if (uiLanguage == "en") "Download Vosk ($currentLanguage)" else "Descargar Vosk ($currentLanguage)"
+                            }
                             FilledTonalButton(
                                 onClick = { viewModel.downloadModel(voskModelId) },
                                 modifier = Modifier.testTag("download_vosk_button")
                             ) {
-                                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(13.dp))
+                                Icon(
+                                    imageVector = if (voskState == DownloadStatus.WAITING_FOR_WIFI) Icons.Default.WifiOff else Icons.Default.Download,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(13.dp)
+                                )
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Descargar Vosk ($currentLanguage)", style = TextStyleWithSafeSize().copy(fontSize = 11.sp))
+                                Text(voskBtnLabel, style = TextStyleWithSafeSize().copy(fontSize = 11.sp))
                             }
                         }
 
                         // Whisper Local
+                        val whisperState = modelStatesMap["whisper_tiny"]?.status
                         if (isWhisperDownloaded) {
                             Button(
                                 onClick = { viewModel.setChosenEngine("whisper_cpp") },
@@ -308,10 +321,19 @@ fun SttScreen(
                                 Text("Whisper Local (Offline)", style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold))
                             }
                         } else {
+                            val whisperBtnLabel = when (whisperState) {
+                                DownloadStatus.WAITING_FOR_WIFI -> if (uiLanguage == "en") "Waiting for Wi-Fi" else "Esperando Wi-Fi"
+                                DownloadStatus.DOWNLOADING -> if (uiLanguage == "en") "Downloading..." else "Descargando..."
+                                else -> if (uiLanguage == "en") "Download Whisper Tiny" else "Descargar Whisper Tiny"
+                            }
                             FilledTonalButton(onClick = { viewModel.downloadModel("whisper_tiny") }) {
-                                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(13.dp))
+                                Icon(
+                                    imageVector = if (whisperState == DownloadStatus.WAITING_FOR_WIFI) Icons.Default.WifiOff else Icons.Default.Download,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(13.dp)
+                                )
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Descargar Whisper Tiny", style = TextStyleWithSafeSize().copy(fontSize = 11.sp))
+                                Text(whisperBtnLabel, style = TextStyleWithSafeSize().copy(fontSize = 11.sp))
                             }
                         }
 
@@ -423,12 +445,16 @@ fun SttScreen(
             }
 
             val isFileTranscribing by viewModel.isFileTranscribing.collectAsStateWithLifecycle()
-            val fileEngine = remember(currentEngine, isWhisperDownloaded, isVoskDownloaded) {
+            val fileEngine = remember(currentEngine, currentLanguage, isWhisperDownloaded, isVoskDownloaded) {
                 viewModel.getFileTranscriptionEngine()
             }
 
             Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                color = if (fileEngine == null) {
+                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                },
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -436,12 +462,29 @@ fun SttScreen(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(imageVector = Icons.Default.Info, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                    Icon(
+                        imageVector = if (fileEngine == null) Icons.Default.Warning else Icons.Default.Info,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                        tint = if (fileEngine == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                    )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "Transcriptor de archivos: ${fileEngine.displayName} (MediaCodec 16 kHz Mono)",
+                        text = if (fileEngine != null) {
+                            if (uiLanguage == "en") {
+                                "File transcriber: ${fileEngine.displayName} (MediaCodec 16 kHz Mono)"
+                            } else {
+                                "Transcriptor de archivos: ${fileEngine.displayName} (MediaCodec 16 kHz Mono)"
+                            }
+                        } else {
+                            if (uiLanguage == "en") {
+                                "No engine available for file transcription. Download Vosk or Whisper Tiny, or configure an API Key."
+                            } else {
+                                "Ningún motor disponible para transcribir archivos. Descarga Vosk o Whisper Tiny, o configura una API Key."
+                            }
+                        },
                         fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (fileEngine == null) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
@@ -453,10 +496,11 @@ fun SttScreen(
             ) {
                 OutlinedButton(
                     onClick = { filePickerLauncher.launch(arrayOf("*/*")) },
-                    enabled = !isFileTranscribing,
+                    enabled = !isFileTranscribing && fileEngine != null,
                     modifier = Modifier
                         .weight(1f)
-                        .height(50.dp),
+                        .height(50.dp)
+                        .testTag("import_media_button"),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -497,6 +541,8 @@ fun SttScreen(
                     }
                 }
             }
+
+            Spacer(modifier = Modifier.height(16.dp))
         }
     }
 }
@@ -514,6 +560,7 @@ fun formatSttStatusLabel(status: SttStatus, detail: String?, uiLanguage: String)
             if (isEn) "Transcribing..." else "Transcribiendo..."
         }
         SttStatus.DOWNLOADING -> if (isEn) "Downloading..." else "Descargando..."
+        SttStatus.WAITING_FOR_WIFI -> if (isEn) "Waiting for Wi-Fi" else "Esperando Wi-Fi"
         SttStatus.DECODING -> if (detail != null) {
             if (isEn) "Decoding ($detail)..." else "Decodificando ($detail)..."
         } else {

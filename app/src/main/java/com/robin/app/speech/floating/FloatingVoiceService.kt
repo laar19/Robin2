@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -15,6 +16,7 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
+import android.os.PersistableBundle
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.provider.Settings
@@ -33,13 +35,14 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.robin.app.MainActivity
 import com.robin.app.RobinApplication
-import com.robin.app.data.AppDatabase
+import com.robin.app.data.SettingsRepository
 import com.robin.app.data.TranscriptionItem
 import com.robin.app.data.TranscriptionRepository
 import com.robin.app.speech.OnDeviceSpeechRecognizerHelper
 import com.robin.app.speech.accessibility.VoiceAccessibilityService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
@@ -54,6 +57,7 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
         private const val CHANNEL_ID = "robin_floating_voice_channel"
         private const val NOTIFICATION_ID = 2001
         const val ACTION_STOP = "com.robin.app.speech.floating.STOP"
+        internal const val SENSITIVE_PREVIEW_MASK = "Campo sensible (oculto)"
 
         @Volatile
         var isServiceRunning: Boolean = false
@@ -84,6 +88,7 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
 
     private var isListening = false
     private var speechStartTime: Long = 0
+    private var isSensitiveSession = false
 
     // Views
     private lateinit var bubbleLayout: FrameLayout
@@ -92,7 +97,9 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
     private lateinit var liveText: TextView
     private lateinit var statusText: TextView
 
-    private val serviceScope = CoroutineScope(Dispatchers.IO)
+    internal var serviceScope: CoroutineScope = CoroutineScope(Dispatchers.IO)
+    internal var settingsRepoOverride: SettingsRepository? = null
+    internal var transcriptionRepoOverride: TranscriptionRepository? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -304,22 +311,26 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
         }
     }
 
-    private fun onBubbleClicked() {
+    internal fun onBubbleClicked() {
         if (isListening) {
             speechHelper?.stopListening()
             updateBubbleState(false)
         } else {
+            isSensitiveSession = VoiceAccessibilityService.isFocusedNodePassword()
             speechStartTime = System.currentTimeMillis()
             updateBubbleState(true)
-            cardLayout.visibility = View.VISIBLE
-            liveText.text = "Escuchando..."
-            statusText.text = "Micrófono activo"
+            if (::cardLayout.isInitialized) cardLayout.visibility = View.VISIBLE
+            if (::liveText.isInitialized) {
+                liveText.text = if (isSensitiveSession) SENSITIVE_PREVIEW_MASK else "Escuchando..."
+            }
+            if (::statusText.isInitialized) statusText.text = "Micrófono activo"
             speechHelper?.startListening()
         }
     }
 
     private fun updateBubbleState(listening: Boolean) {
         isListening = listening
+        if (!::bubbleLayout.isInitialized) return
         if (listening) {
             // Glowing red / pulsing state
             bubbleLayout.background = createCircleDrawable(Color.parseColor("#DC2626"), Color.parseColor("#FCA5A5"), dpToPx(3))
@@ -344,46 +355,78 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
     }
 
     override fun onPartialResult(fullText: String, diffText: String) {
-        cardLayout.visibility = View.VISIBLE
-        liveText.text = fullText
+        val sensitive = isSensitiveSession || VoiceAccessibilityService.isFocusedNodePassword()
+        if (::cardLayout.isInitialized) cardLayout.visibility = View.VISIBLE
+        if (::liveText.isInitialized) {
+            liveText.text = if (sensitive) SENSITIVE_PREVIEW_MASK else fullText
+        }
     }
 
     override fun onFinalResult(finalText: String) {
         updateBubbleState(false)
+        val startedSensitive = isSensitiveSession
+        isSensitiveSession = false
         if (finalText.isNotBlank()) {
-            liveText.text = finalText
-            statusText.text = "¡Transcripción completada!"
-            statusText.setTextColor(Color.parseColor("#4ADE80"))
-
-            handleCompletedTranscription(finalText)
+            val isPassword = startedSensitive || VoiceAccessibilityService.isFocusedNodePassword()
+            if (::liveText.isInitialized) {
+                liveText.text = if (isPassword) SENSITIVE_PREVIEW_MASK else finalText
+            }
+            if (::statusText.isInitialized) {
+                statusText.text = "¡Transcripción completada!"
+                statusText.setTextColor(Color.parseColor("#4ADE80"))
+            }
+            handleCompletedTranscription(finalText, isPassword)
         }
     }
 
     override fun onError(errorCode: Int, errorMsg: String, fallbackText: String) {
         updateBubbleState(false)
-        statusText.text = errorMsg
-        statusText.setTextColor(Color.parseColor("#EF4444"))
+        val startedSensitive = isSensitiveSession
+        isSensitiveSession = false
+        if (::statusText.isInitialized) {
+            statusText.text = errorMsg
+            statusText.setTextColor(Color.parseColor("#EF4444"))
+        }
 
         if (fallbackText.isNotBlank()) {
-            liveText.text = fallbackText
-            handleCompletedTranscription(fallbackText)
+            val isPassword = startedSensitive || VoiceAccessibilityService.isFocusedNodePassword()
+            if (::liveText.isInitialized) {
+                liveText.text = if (isPassword) SENSITIVE_PREVIEW_MASK else fallbackText
+            }
+            handleCompletedTranscription(fallbackText, isPassword)
         }
     }
 
     override fun onEndOfSpeech() {
-        statusText.text = "Procesando..."
+        if (::statusText.isInitialized) statusText.text = "Procesando..."
     }
 
-    private fun handleCompletedTranscription(text: String) {
+    internal fun handleCompletedTranscription(
+        text: String,
+        isPasswordFieldOverride: Boolean = isSensitiveSession || VoiceAccessibilityService.isFocusedNodePassword()
+    ) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
 
-        // 1. Copy text to system clipboard
+        if (isPasswordFieldOverride) {
+            if (::liveText.isInitialized) {
+                liveText.text = SENSITIVE_PREVIEW_MASK
+            }
+            Log.d(TAG, "Skipping clipboard copy, toast text, and history save: focused field is password")
+            return
+        }
+
+        // 1. Copy text to system clipboard (marked sensitive on Android 13+)
         try {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clip = ClipData.newPlainText("Robin Dictado", trimmed)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                clip.description.extras = PersistableBundle().apply {
+                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                }
+            }
             clipboard.setPrimaryClip(clip)
-            Toast.makeText(this, "📋 Copiado: \"$trimmed\"", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Copiado", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             Log.e(TAG, "Error copying to clipboard", e)
         }
@@ -394,32 +437,45 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
             Toast.makeText(this, "✓ Inyectado en campo activo", Toast.LENGTH_SHORT).show()
         }
 
-        // 3. Persist to Room Database with tag "Widget Flotante" (if enabled in settings)
-        val prefs = applicationContext.getSharedPreferences("robin_settings", Context.MODE_PRIVATE)
-        val allowHistory = prefs.getBoolean("save_ime_floating_history", true)
-        if (allowHistory) {
-            val durationSecs = ((System.currentTimeMillis() - speechStartTime) / 1000).coerceAtLeast(1)
-            serviceScope.launch {
-                try {
-                    val repo = (application as? RobinApplication)?.container?.transcriptionRepository
-                        ?: AppDatabase.getDatabase(applicationContext).let { TranscriptionRepository(it.transcriptionDao()) }
-                    repo.insert(
-                        TranscriptionItem(
-                            text = trimmed,
-                            timestamp = System.currentTimeMillis(),
-                            engine = "Widget Flotante",
-                            durationSecs = durationSecs,
-                            isFavorite = false,
-                            source = "widget"
-                        )
-                    )
-                    Log.d(TAG, "Saved floating transcription to Room DB via container")
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error saving floating transcription to DB", e)
+        // 3. Persist to Room Database reading live DataStore preference (fail closed)
+        val durationSecs = ((System.currentTimeMillis() - speechStartTime) / 1000).coerceAtLeast(1)
+        serviceScope.launch {
+            val allowHistory = try {
+                val settingsRepo = settingsRepoOverride
+                    ?: (application as? RobinApplication)?.container?.settingsRepository
+                if (settingsRepo == null) {
+                    false
+                } else {
+                    settingsRepo.userSettingsFlow.first().saveImeFloatingHistory
                 }
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to read saveImeFloatingHistory setting; skipping save")
+                false
             }
-        } else {
-            Log.d(TAG, "Skipping saving floating transcription: save_ime_floating_history is disabled")
+
+            if (!allowHistory) {
+                Log.d(TAG, "Skipping saving floating transcription: saveImeFloatingHistory disabled or unavailable")
+                return@launch
+            }
+
+            try {
+                val repo = transcriptionRepoOverride
+                    ?: (application as? RobinApplication)?.container?.transcriptionRepository
+                    ?: return@launch
+                repo.insert(
+                    TranscriptionItem(
+                        text = trimmed,
+                        timestamp = System.currentTimeMillis(),
+                        engine = "Widget Flotante",
+                        durationSecs = durationSecs,
+                        isFavorite = false,
+                        source = "widget"
+                    )
+                )
+                Log.d(TAG, "Saved floating transcription to Room DB via container")
+            } catch (e: Exception) {
+                Log.e(TAG, "Error saving floating transcription to DB", e)
+            }
         }
     }
 

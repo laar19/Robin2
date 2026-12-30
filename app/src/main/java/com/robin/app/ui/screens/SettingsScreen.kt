@@ -16,6 +16,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.robin.app.MainActivity.RobinTranslations
+import com.robin.app.speech.DownloadStatus
 import com.robin.app.speech.ModelDownloadManager
 import com.robin.app.ui.components.verticalScrollAndCompactLayout
 import com.robin.app.viewmodel.SettingsViewModel
@@ -37,6 +38,7 @@ fun SettingsScreen(
     var showGeminiKey by remember { mutableStateOf(false) }
 
     val models = viewModel.speechModels.collectAsStateWithLifecycle().value
+    val modelStatesMap by viewModel.modelStatesMap.collectAsStateWithLifecycle()
     val totalStorageBytes by viewModel.totalModelsStorageBytes.collectAsStateWithLifecycle()
     val totalMb = totalStorageBytes.toDouble() / (1024.0 * 1024.0)
 
@@ -280,6 +282,15 @@ fun SettingsScreen(
 
                     models.forEach { model ->
                         val isDownloaded = ModelDownloadManager.isModelDownloaded(viewModel.getApplication(), model.id)
+                        val downloadStatus = modelStatesMap[model.id]?.status
+                        val statusText = when {
+                            isDownloaded -> if (uiLanguage == "en") "Installed" else "Instalado"
+                            downloadStatus == DownloadStatus.WAITING_FOR_WIFI -> if (uiLanguage == "en") "Waiting for Wi-Fi" else "Esperando Wi-Fi"
+                            downloadStatus == DownloadStatus.DOWNLOADING -> if (uiLanguage == "en") "Downloading..." else "Descargando..."
+                            downloadStatus == DownloadStatus.ENQUEUED -> if (uiLanguage == "en") "Queued" else "En cola"
+                            downloadStatus == DownloadStatus.FAILED -> if (uiLanguage == "en") "Failed" else "Falló"
+                            else -> if (uiLanguage == "en") "Not downloaded" else "No descargado"
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -289,18 +300,23 @@ fun SettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(model.name, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                Text("${model.formattedSize} • ${if (isDownloaded) "Instalado" else "No descargado"}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("${model.formattedSize} • $statusText", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             if (isDownloaded) {
                                 TextButton(onClick = { viewModel.deleteModel(model.id) }) {
-                                    Text("Borrar", color = MaterialTheme.colorScheme.error, fontSize = 11.sp)
+                                    Text(if (uiLanguage == "en") "Delete" else "Borrar", color = MaterialTheme.colorScheme.error, fontSize = 11.sp)
                                 }
                             } else {
+                                val btnLabel = when (downloadStatus) {
+                                    DownloadStatus.WAITING_FOR_WIFI -> if (uiLanguage == "en") "Waiting for Wi-Fi" else "Esperando Wi-Fi"
+                                    DownloadStatus.DOWNLOADING -> if (uiLanguage == "en") "Downloading..." else "Descargando..."
+                                    else -> if (uiLanguage == "en") "Download" else "Descargar"
+                                }
                                 Button(
                                     onClick = { viewModel.downloadModel(model.id) },
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                                 ) {
-                                    Text("Descargar", fontSize = 11.sp)
+                                    Text(btnLabel, fontSize = 11.sp)
                                 }
                             }
                         }

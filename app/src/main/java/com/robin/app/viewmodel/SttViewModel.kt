@@ -14,6 +14,7 @@ import com.robin.app.audio.RecordingsCleanup
 import com.robin.app.audio.UnsupportedAudioFormatException
 import com.robin.app.data.TranscriptionItem
 import com.robin.app.data.TranscriptionRepository
+import com.robin.app.speech.DownloadStatus
 import com.robin.app.speech.ModelDownloadManager
 import com.robin.app.speech.ModelState
 import com.robin.app.speech.SpeechManager
@@ -151,19 +152,19 @@ class SttViewModel @JvmOverloads constructor(
         return enginesMap[chosenEngine.value] ?: androidSttEngine
     }
 
-    fun getFileTranscriptionEngine(): SttEngine {
-        val current = getActiveSttEngine()
-        if (current.supportsFileTranscription()) {
-            return current
-        }
+    fun getFileTranscriptionEngine(): SttEngine? {
         val app = getApplication<Application>()
         val lang = currentLanguage.value
+        val current = getActiveSttEngine()
+        if (current.supportsFileTranscription() && current.isAvailable(app, lang)) {
+            return current
+        }
         return when {
             whisperLocalEngine.isAvailable(app, lang) -> whisperLocalEngine
             voskEngine.isAvailable(app, lang) -> voskEngine
             whisperApiEngine.isAvailable(app, lang) -> whisperApiEngine
             geminiSttEngine.isAvailable(app, lang) -> geminiSttEngine
-            else -> whisperLocalEngine
+            else -> null
         }
     }
 
@@ -192,14 +193,26 @@ class SttViewModel @JvmOverloads constructor(
     }
 
     private fun initModelObservers() {
-        val catalog = ModelDownloadManager.loadCatalog(getApplication())
+        val app = getApplication<Application>()
+        val catalog = ModelDownloadManager.loadCatalog(app)
         catalog.forEach { model ->
             viewModelScope.launch {
-                ModelDownloadManager.getModelStateFlow(getApplication(), model.id).collect { state ->
+                ModelDownloadManager.getModelStateFlow(app, model.id, settingsRepo).collect { state ->
                     val current = modelStatesMap.value.toMutableMap()
                     current[model.id] = state
                     modelStatesMap.value = current
                     checkModelStatuses()
+                    if (state.status == DownloadStatus.WAITING_FOR_WIFI &&
+                        (_sttStatus.value == SttStatus.DOWNLOADING || _sttStatus.value == SttStatus.IDLE)
+                    ) {
+                        _statusDetail.value = null
+                        _sttStatus.value = SttStatus.WAITING_FOR_WIFI
+                    } else if (state.status == DownloadStatus.DOWNLOADING &&
+                        _sttStatus.value == SttStatus.WAITING_FOR_WIFI
+                    ) {
+                        _statusDetail.value = null
+                        _sttStatus.value = SttStatus.DOWNLOADING
+                    }
                 }
             }
         }
@@ -207,9 +220,15 @@ class SttViewModel @JvmOverloads constructor(
 
     fun downloadModel(modelId: String) {
         val app = getApplication<Application>()
-        ModelDownloadManager.downloadModel(app, modelId, false)
-        _statusDetail.value = null
-        _sttStatus.value = SttStatus.DOWNLOADING
+        viewModelScope.launch {
+            val wifiOnly = ModelDownloadManager.enqueueDownloadRespectingSettings(app, modelId, settingsRepo)
+            _statusDetail.value = null
+            _sttStatus.value = if (wifiOnly && ModelDownloadManager.isMeteredOrNonWifi(app)) {
+                SttStatus.WAITING_FOR_WIFI
+            } else {
+                SttStatus.DOWNLOADING
+            }
+        }
     }
 
     fun startRecording() {
@@ -473,7 +492,7 @@ class SttViewModel @JvmOverloads constructor(
                 _isListening.value = false
                 _statusDetail.value = null
             }
-            SttStatus.PROCESSING, SttStatus.TRANSCRIBING, SttStatus.DOWNLOADING, SttStatus.DECODING -> {
+            SttStatus.PROCESSING, SttStatus.TRANSCRIBING, SttStatus.DOWNLOADING, SttStatus.WAITING_FOR_WIFI, SttStatus.DECODING -> {
                 _isListening.value = false
             }
         }
@@ -564,6 +583,19 @@ class SttViewModel @JvmOverloads constructor(
     fun processImportedFile(inputStream: InputStream, filename: String) {
         val app = getApplication<Application>()
         val engine = getFileTranscriptionEngine()
+        if (engine == null) {
+            try {
+                inputStream.close()
+            } catch (_: Exception) {}
+            _matchError.value = if (uiLanguage.value == "en") {
+                "No engine available for file transcription. Download Vosk or Whisper Tiny, or configure an API Key."
+            } else {
+                "No hay ningún motor disponible para transcribir archivos. Descarga Vosk o Whisper Tiny, o configura una API Key."
+            }
+            _statusDetail.value = null
+            _sttStatus.value = SttStatus.ERROR
+            return
+        }
         val lang = currentLanguage.value
 
         fileTranscriptionJob?.cancel()

@@ -7,7 +7,9 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.robin.app.RobinApplication
+import com.robin.app.speech.DownloadStatus
 import com.robin.app.speech.ModelDownloadManager
+import com.robin.app.speech.ModelState
 import com.robin.app.tts.PiperEngine
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,6 +56,7 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
     val importedTtsText: SharedFlow<String> = _importedTtsText.asSharedFlow()
 
     val isPiperDownloaded = MutableStateFlow(false)
+    val modelStatesMap = MutableStateFlow<Map<String, ModelState>>(emptyMap())
 
     init {
         // Init Android native TTS
@@ -76,6 +79,26 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         checkPiperStatus()
+        initPiperObservers()
+    }
+
+    private fun initPiperObservers() {
+        val app = getApplication<Application>()
+        listOf(ModelDownloadManager.PIPER_ES, ModelDownloadManager.PIPER_EN).forEach { modelId ->
+            viewModelScope.launch {
+                ModelDownloadManager.getModelStateFlow(app, modelId, settingsRepo).collect { state ->
+                    val updated = modelStatesMap.value.toMutableMap()
+                    updated[modelId] = state
+                    modelStatesMap.value = updated
+                    checkPiperStatus()
+                    if (state.status == DownloadStatus.WAITING_FOR_WIFI) {
+                        _statusLabel.value = if (uiLanguage.value == "en") "Waiting for Wi-Fi" else "Esperando Wi-Fi"
+                    } else if (state.status == DownloadStatus.DOWNLOADING) {
+                        _statusLabel.value = if (uiLanguage.value == "en") "Downloading..." else "Descargando..."
+                    }
+                }
+            }
+        }
     }
 
     fun checkPiperStatus() {
@@ -100,7 +123,15 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun downloadPiperModel(modelId: String) {
-        ModelDownloadManager.downloadModel(getApplication(), modelId, false)
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val wifiOnly = ModelDownloadManager.enqueueDownloadRespectingSettings(app, modelId, settingsRepo)
+            _statusLabel.value = if (wifiOnly && ModelDownloadManager.isMeteredOrNonWifi(app)) {
+                if (uiLanguage.value == "en") "Waiting for Wi-Fi" else "Esperando Wi-Fi"
+            } else {
+                if (uiLanguage.value == "en") "Downloading..." else "Descargando..."
+            }
+        }
     }
 
     fun speakText(text: String) {

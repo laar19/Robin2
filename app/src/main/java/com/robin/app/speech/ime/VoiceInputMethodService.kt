@@ -7,12 +7,14 @@ import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.text.InputType
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.ImageButton
@@ -20,12 +22,13 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.robin.app.RobinApplication
-import com.robin.app.data.AppDatabase
+import com.robin.app.data.SettingsRepository
 import com.robin.app.data.TranscriptionItem
 import com.robin.app.data.TranscriptionRepository
 import com.robin.app.speech.OnDeviceSpeechRecognizerHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
@@ -34,10 +37,30 @@ import kotlinx.coroutines.launch
  */
 class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHelper.Listener {
 
+    companion object {
+        internal const val SENSITIVE_PREVIEW_MASK = "Campo sensible (oculto)"
+
+        fun isSensitiveEditorInfo(editorInfo: EditorInfo?): Boolean {
+            if (editorInfo == null) return false
+            val inputType = editorInfo.inputType
+            val variation = inputType and InputType.TYPE_MASK_VARIATION
+            val isPassword = (inputType and InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT &&
+                (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)
+            val isNumberPassword = (inputType and InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_NUMBER &&
+                variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            val noPersonalizedLearning =
+                (editorInfo.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
+            return isPassword || isNumberPassword || noPersonalizedLearning
+        }
+    }
+
     private val TAG = "VoiceIME"
     private var speechHelper: OnDeviceSpeechRecognizerHelper? = null
     private var isListening = false
     private var speechStartTime: Long = 0
+    private var isSensitiveSession: Boolean = false
 
     // UI elements
     private lateinit var statusText: TextView
@@ -47,7 +70,13 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
     private lateinit var waveContainer: LinearLayout
     private val waveBars = mutableListOf<View>()
 
-    private val serviceScope = CoroutineScope(Dispatchers.IO)
+    internal var serviceScope: CoroutineScope = CoroutineScope(Dispatchers.IO)
+    internal var settingsRepoOverride: SettingsRepository? = null
+    internal var transcriptionRepoOverride: TranscriptionRepository? = null
+    internal var editorInfoOverride: (() -> EditorInfo?)? = null
+
+    internal fun getPreviewTextForTest(): String =
+        if (::previewText.isInitialized) previewText.text.toString() else ""
 
     override fun onCreate() {
         super.onCreate()
@@ -270,20 +299,28 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
         return rootLayout
     }
 
-    private fun toggleSpeechRecognition() {
+    internal fun toggleSpeechRecognition() {
         if (isListening) {
             speechHelper?.stopListening()
             updateUiListening(false)
         } else {
+            val activeInfo = editorInfoOverride?.invoke() ?: currentInputEditorInfo
+            isSensitiveSession = isSensitiveEditorInfo(activeInfo)
             speechStartTime = System.currentTimeMillis()
             updateUiListening(true)
-            statusText.text = "Iniciando escucha..."
+            if (::statusText.isInitialized) {
+                statusText.text = "Iniciando escucha..."
+            }
+            if (::previewText.isInitialized) {
+                previewText.text = if (isSensitiveSession) SENSITIVE_PREVIEW_MASK else "Escuchando..."
+            }
             speechHelper?.startListening()
         }
     }
 
     private fun updateUiListening(listening: Boolean) {
         isListening = listening
+        if (!::micButton.isInitialized || !::statusText.isInitialized) return
         if (listening) {
             micButton.background = createCircleDrawable(Color.parseColor("#EF4444")) // Red pulsing
             statusText.text = "Escuchando voz..."
@@ -324,73 +361,86 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
     }
 
     override fun onPartialResult(fullText: String, diffText: String) {
-        previewText.text = fullText
+        if (::previewText.isInitialized) {
+            previewText.text = if (isSensitiveSession) SENSITIVE_PREVIEW_MASK else fullText
+        }
         // Use composing text to stream directly into the active field without repeating words
         currentInputConnection?.setComposingText(fullText, 1)
     }
 
     override fun onFinalResult(finalText: String) {
         updateUiListening(false)
+        val sensitive = isSensitiveSession
+        isSensitiveSession = false
         if (finalText.isNotBlank()) {
-            previewText.text = finalText
+            if (::previewText.isInitialized) {
+                previewText.text = if (sensitive) SENSITIVE_PREVIEW_MASK else finalText
+            }
             currentInputConnection?.finishComposingText()
             currentInputConnection?.commitText(" ", 1)
 
             val durationSecs = ((System.currentTimeMillis() - speechStartTime) / 1000).coerceAtLeast(1)
-            saveTranscriptionToRoom(finalText, durationSecs)
+            saveTranscriptionToRoom(finalText, durationSecs, sensitive)
         }
     }
 
     override fun onError(errorCode: Int, errorMsg: String, fallbackText: String) {
         updateUiListening(false)
-        statusText.text = errorMsg
-        statusText.setTextColor(Color.parseColor("#EF4444"))
+        val sensitive = isSensitiveSession
+        isSensitiveSession = false
+        if (::statusText.isInitialized) {
+            statusText.text = errorMsg
+            statusText.setTextColor(Color.parseColor("#EF4444"))
+        }
 
         if (fallbackText.isNotBlank()) {
-            previewText.text = fallbackText
+            if (::previewText.isInitialized) {
+                previewText.text = if (sensitive) SENSITIVE_PREVIEW_MASK else fallbackText
+            }
             currentInputConnection?.finishComposingText()
             currentInputConnection?.commitText(" ", 1)
             val durationSecs = ((System.currentTimeMillis() - speechStartTime) / 1000).coerceAtLeast(1)
-            saveTranscriptionToRoom(fallbackText, durationSecs)
+            saveTranscriptionToRoom(fallbackText, durationSecs, sensitive)
         }
     }
 
     override fun onEndOfSpeech() {
-        statusText.text = "Procesando transcripción..."
+        if (::statusText.isInitialized) {
+            statusText.text = "Procesando transcripción..."
+        }
     }
 
-    private fun saveTranscriptionToRoom(text: String, durationSecs: Long) {
-        // 1. Check if user disabled saving IME & Floating dictations in settings
-        val prefs = applicationContext.getSharedPreferences("robin_settings", Context.MODE_PRIVATE)
-        val allowHistory = prefs.getBoolean("save_ime_floating_history", true)
-        if (!allowHistory) {
-            Log.d(TAG, "Skipping saving IME transcription: save_ime_floating_history is disabled by user")
+    private fun saveTranscriptionToRoom(text: String, durationSecs: Long, sensitive: Boolean) {
+        // 1. Never save dictation started on a sensitive/password field
+        if (sensitive) {
+            Log.d(TAG, "Skipping saving IME transcription: field was sensitive at dictation start")
             return
         }
 
-        // 2. Check if current field is password or sensitive
-        val editorInfo = currentInputEditorInfo
-        if (editorInfo != null) {
-            val inputType = editorInfo.inputType
-            val variation = inputType and android.text.InputType.TYPE_MASK_VARIATION
-            val isPassword = (inputType and android.text.InputType.TYPE_MASK_CLASS) == android.text.InputType.TYPE_CLASS_TEXT &&
-                    (variation == android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-                            variation == android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
-                            variation == android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)
-            val isNumberPassword = (inputType and android.text.InputType.TYPE_MASK_CLASS) == android.text.InputType.TYPE_CLASS_NUMBER &&
-                    variation == android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
-            val noPersonalizedLearning = (editorInfo.imeOptions and android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
-
-            if (isPassword || isNumberPassword || noPersonalizedLearning) {
-                Log.d(TAG, "Skipping saving IME transcription: field is password or has IME_FLAG_NO_PERSONALIZED_LEARNING")
-                return
-            }
-        }
-
+        // 2. Read live preference from DataStore SettingsRepository; fail closed on any error
         serviceScope.launch {
+            val allowHistory = try {
+                val settingsRepo = settingsRepoOverride
+                    ?: (application as? RobinApplication)?.container?.settingsRepository
+                if (settingsRepo == null) {
+                    false
+                } else {
+                    settingsRepo.userSettingsFlow.first().saveImeFloatingHistory
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to read saveImeFloatingHistory setting; skipping save")
+                false
+            }
+
+            if (!allowHistory) {
+                Log.d(TAG, "Skipping saving IME transcription: saveImeFloatingHistory disabled or unavailable")
+                return@launch
+            }
+
             try {
-                val repo = (application as? RobinApplication)?.container?.transcriptionRepository
-                    ?: AppDatabase.getDatabase(applicationContext).let { TranscriptionRepository(it.transcriptionDao()) }
+                val repo = transcriptionRepoOverride
+                    ?: (application as? RobinApplication)?.container?.transcriptionRepository
+                    ?: return@launch
                 repo.insert(
                     TranscriptionItem(
                         text = text.trim(),

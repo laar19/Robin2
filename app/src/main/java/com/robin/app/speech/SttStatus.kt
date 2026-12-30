@@ -13,6 +13,7 @@ enum class SttStatus {
     PROCESSING,
     TRANSCRIBING,
     DOWNLOADING,
+    WAITING_FOR_WIFI,
     DECODING,
     CANCELLED,
     NO_SPEECH,

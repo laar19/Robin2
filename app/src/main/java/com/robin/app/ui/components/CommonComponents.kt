@@ -197,7 +197,7 @@ fun EngineListItem(
 ) {
     val statusColor = if (downloaded) Color(0xFF059669) else Color(0xFFD97706)
     val notDownloadedLabel = if (uiLanguage.equals("en", ignoreCase = true)) "not downloaded" else "sin descargar"
-    val statusLabel = if (downloaded) " ✓" else " ($notDownloadedLabel)"
+    val statusLabel = if (downloaded) "✓" else notDownloadedLabel
     Surface(
         color = Color.White.copy(alpha = 0.4f),
         shape = RoundedCornerShape(16.dp),
@@ -213,14 +213,24 @@ fun EngineListItem(
                     .size(8.dp)
                     .background(statusColor, CircleShape)
             )
-            Text(
-                text = "$name$statusLabel",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color(0xFF1E293B),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Column {
+                Text(
+                    text = name,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFF1E293B),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = statusLabel,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = statusColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }

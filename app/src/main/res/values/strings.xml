@@ -1,4 +1,4 @@
 <resources>
     <string name="app_name">Robin</string>
-    <string name="accessibility_service_desc">Permite a Robin pegar el texto que dictes por voz directamente en el campo de texto enfocado en cualquier aplicación. No recopila ni transmite ningún dato.</string>
+    <string name="accessibility_service_desc">Permite a Robin leer el campo de texto enfocado (su texto actual y si es de contraseña) para añadir el dictado y proteger contraseñas. Este servicio no guarda ni envía ese contenido por sí mismo; el audio dictado puede enviarse a Google (si el reconocimiento no es local), Whisper API o Gemini según el motor elegido. Es opcional: sin él, el texto se copia al portapapeles.</string>
 </resources>

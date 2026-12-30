@@ -17,10 +17,22 @@ class VoiceAccessibilityService : AccessibilityService() {
         @Volatile
         private var instance: VoiceAccessibilityService? = null
 
+        @Volatile
+        internal var passwordCheckOverride: (() -> Boolean)? = null
+
         /**
          * Returns true if the service is currently enabled and connected.
          */
         fun isServiceRunning(): Boolean = instance != null
+
+        /**
+         * Returns true if the currently focused input node is marked as a password field.
+         */
+        fun isFocusedNodePassword(): Boolean {
+            passwordCheckOverride?.let { return it() }
+            val service = instance ?: return false
+            return service.checkFocusedNodePassword()
+        }
 
         /**
          * Injects the specified text into the currently active editable input field.
@@ -57,12 +69,31 @@ class VoiceAccessibilityService : AccessibilityService() {
         Log.d(TAG, "VoiceAccessibilityService destroyed")
     }
 
+    private fun checkFocusedNodePassword(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        var targetNode: AccessibilityNodeInfo? = null
+        return try {
+            targetNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                ?: findEditableNode(root)
+            targetNode?.isPassword == true
+        } catch (e: Exception) {
+            Log.w(TAG, "Error checking focused node sensitivity", e)
+            false
+        } finally {
+            if (targetNode != null && targetNode != root) {
+                try {
+                    targetNode.recycle()
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
     private fun performInjection(text: String): Boolean {
         val root = rootInActiveWindow ?: return false
         try {
             // Attempt 1: Standard input focus search
             var targetNode = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            
+
             // Attempt 2: If standard focus not found, search recursively for an editable or focused node
             if (targetNode == null) {
                 targetNode = findEditableNode(root)

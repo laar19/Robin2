@@ -37,7 +37,7 @@ data class RobinUserSettings(
     val audioLanguage: String = "es"
 )
 
-class SettingsRepository(private val context: Context) {
+open class SettingsRepository(private val context: Context) {
 
     companion object {
         val KEY_UI_LANGUAGE = stringPreferencesKey("ui_language")
@@ -54,7 +54,7 @@ class SettingsRepository(private val context: Context) {
         val KEY_AUDIO_LANGUAGE = stringPreferencesKey("audio_language")
     }
 
-    val userSettingsFlow: Flow<RobinUserSettings> = context.settingsDataStore.data
+    open val userSettingsFlow: Flow<RobinUserSettings> = context.settingsDataStore.data
         .catch { exception ->
             if (exception is IOException) {
                 emit(emptyPreferences())

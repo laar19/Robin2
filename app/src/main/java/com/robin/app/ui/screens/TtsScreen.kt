@@ -132,6 +132,7 @@ fun TtsScreen(
                                 if (!isPiperDownloaded) {
                                     val subLabel = when (piperState) {
                                         DownloadStatus.WAITING_FOR_WIFI,
+                                        DownloadStatus.RETRYING,
                                         DownloadStatus.DOWNLOADING,
                                         DownloadStatus.INSTALLING -> ModelDownloadManager.formatDownloadProgressLabel(piperModelState, uiLanguage)
                                         else -> if (uiLanguage == "en") "not downloaded" else "sin descargar"
@@ -166,6 +167,7 @@ fun TtsScreen(
                                 Text(
                                     when (piperState) {
                                         DownloadStatus.WAITING_FOR_WIFI -> if (uiLanguage == "en") "Waiting for Wi-Fi to start download." else "Esperando Wi-Fi para iniciar la descarga."
+                                        DownloadStatus.RETRYING,
                                         DownloadStatus.DOWNLOADING,
                                         DownloadStatus.INSTALLING -> ModelDownloadManager.formatDownloadProgressLabel(piperModelState, uiLanguage)
                                         else -> if (uiLanguage == "en") "Download the neural voice to use Piper offline." else "Descarga la voz neuronal para usar Piper sin conexión."
@@ -175,6 +177,7 @@ fun TtsScreen(
                             }
                             val btnLabel = when (piperState) {
                                 DownloadStatus.WAITING_FOR_WIFI,
+                                DownloadStatus.RETRYING,
                                 DownloadStatus.DOWNLOADING,
                                 DownloadStatus.INSTALLING -> ModelDownloadManager.formatDownloadProgressLabel(piperModelState, uiLanguage)
                                 else -> if (uiLanguage == "en") "Download" else "Descargar"

@@ -3,6 +3,7 @@ package com.robin.app.speech
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
@@ -10,6 +11,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.workDataOf
+import java.util.concurrent.TimeUnit
 import com.robin.app.RobinApplication
 import com.robin.app.data.SettingsRepository
 import kotlinx.coroutines.flow.Flow
@@ -44,6 +46,7 @@ enum class DownloadStatus {
     NOT_DOWNLOADED,
     ENQUEUED,
     WAITING_FOR_WIFI,
+    RETRYING,
     DOWNLOADING,
     INSTALLING,
     INSTALLED,
@@ -211,6 +214,11 @@ object ModelDownloadManager {
 
         val workRequest = OneTimeWorkRequestBuilder<ModelDownloadWorker>()
             .setConstraints(constraints)
+            .setBackoffCriteria(
+                BackoffPolicy.LINEAR,
+                ModelDownloadWorker.RETRY_BACKOFF_SECONDS,
+                TimeUnit.SECONDS
+            )
             .setInputData(workDataOf(ModelDownloadWorker.KEY_MODEL_ID to modelId))
             .addTag("model_download_$modelId")
             .build()
@@ -301,10 +309,13 @@ object ModelDownloadManager {
             }
             WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED -> {
                 val requiresUnmetered = latest.constraints.requiredNetworkType == NetworkType.UNMETERED
-                if (requiresUnmetered && isMeteredOrNonWifi(context)) {
-                    ModelState(status = DownloadStatus.WAITING_FOR_WIFI, progress = 0f)
-                } else {
-                    ModelState(status = DownloadStatus.ENQUEUED, progress = 0f)
+                when {
+                    requiresUnmetered && isMeteredOrNonWifi(context) ->
+                        ModelState(status = DownloadStatus.WAITING_FOR_WIFI, progress = 0f)
+                    latest.runAttemptCount > 0 ->
+                        ModelState(status = DownloadStatus.RETRYING, progress = 0f)
+                    else ->
+                        ModelState(status = DownloadStatus.ENQUEUED, progress = 0f)
                 }
             }
             WorkInfo.State.SUCCEEDED -> {
@@ -407,7 +418,9 @@ object ModelDownloadManager {
 
     fun isActiveDownloadOrInstall(state: ModelState?): Boolean {
         val status = state?.status ?: return false
-        return status == DownloadStatus.DOWNLOADING || status == DownloadStatus.INSTALLING
+        return status == DownloadStatus.DOWNLOADING ||
+            status == DownloadStatus.INSTALLING ||
+            status == DownloadStatus.RETRYING
     }
 
     fun backgroundDownloadNotice(uiLanguage: String): String {
@@ -422,6 +435,7 @@ object ModelDownloadManager {
         val isEn = uiLanguage.equals("en", ignoreCase = true)
         return when (state?.status) {
             DownloadStatus.INSTALLING -> if (isEn) "Installing..." else "Instalando..."
+            DownloadStatus.RETRYING -> if (isEn) "Retrying..." else "Reintentando..."
             DownloadStatus.DOWNLOADING -> {
                 val pct = (state.progress * 100f).toInt().coerceIn(0, 100)
                 if (pct > 0 || state.totalBytes > 0L) {

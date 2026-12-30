@@ -65,8 +65,164 @@ class ModelDownloadWorker(
         private const val MARKER_FILENAME = "installed.json"
         private const val MARKER_TMP_FILENAME = "installed.json.tmp"
         private const val SWAP_SUFFIX = ".robin_swap"
+        private const val RETRY_STATE_SUFFIX = ".retry.json"
+
+        const val MAX_NO_PROGRESS_RETRIES = 5
+        const val RETRY_BACKOFF_SECONDS = 10L
 
         private val modelLocks = ConcurrentHashMap<String, Mutex>()
+
+        @Volatile
+        internal var catalogOverride: List<SpeechModel>? = null
+
+        @Volatile
+        internal var httpClientOverride: OkHttpClient? = null
+
+        @Volatile
+        internal var storageCheckOverride: ((File, Long) -> Boolean)? = null
+
+        private class NetworkIoFailure(cause: java.io.IOException) :
+            java.io.IOException(cause.message ?: cause::class.java.simpleName, cause)
+
+        private class DiskIoFailure(cause: java.io.IOException) :
+            java.io.IOException(cause.message ?: cause::class.java.simpleName, cause)
+
+        internal sealed interface ArchiveInstallResult {
+            data object AlreadyInstalled : ArchiveInstallResult
+            data object Installed : ArchiveInstallResult
+            data object ShaMismatch : ArchiveInstallResult
+        }
+
+        internal data class RetryState(
+            val lastBytes: Long = 0L,
+            val noProgressAttempts: Int = 0
+        )
+
+        internal fun retryStateFile(destDir: File, modelId: String): File {
+            return File(destDir, "$modelId$RETRY_STATE_SUFFIX")
+        }
+
+        internal fun readRetryState(destDir: File, modelId: String): RetryState {
+            val file = retryStateFile(destDir, modelId)
+            if (!file.exists()) return RetryState()
+            return try {
+                val json = JSONObject(file.readText(Charsets.UTF_8))
+                RetryState(
+                    lastBytes = json.optLong("lastBytes", 0L).coerceAtLeast(0L),
+                    noProgressAttempts = json.optInt("noProgressAttempts", 0).coerceAtLeast(0)
+                )
+            } catch (_: Exception) {
+                RetryState()
+            }
+        }
+
+        internal fun writeRetryState(destDir: File, modelId: String, state: RetryState) {
+            try {
+                if (!destDir.exists()) destDir.mkdirs()
+                val json = JSONObject().apply {
+                    put("lastBytes", state.lastBytes.coerceAtLeast(0L))
+                    put("noProgressAttempts", state.noProgressAttempts.coerceAtLeast(0))
+                }
+                retryStateFile(destDir, modelId).writeText(json.toString(), Charsets.UTF_8)
+            } catch (e: Exception) {
+                Log.w(TAG, "No se pudo guardar estado de reintento para $modelId: ${e.message}")
+            }
+        }
+
+        internal fun clearRetryState(destDir: File, modelId: String) {
+            try {
+                val file = retryStateFile(destDir, modelId)
+                if (file.exists()) {
+                    file.delete()
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        /**
+         * Updates the persisted retry state for [modelId] and returns true if WorkManager should
+         * return Result.retry(), or false if MAX_NO_PROGRESS_RETRIES consecutive retries without
+         * forward progress have already been exhausted.
+         */
+        internal fun recordRetryAndShouldRetry(
+            destDir: File,
+            modelId: String,
+            currentPartBytes: Long
+        ): Boolean {
+            val previous = readRetryState(destDir, modelId)
+            return if (currentPartBytes > previous.lastBytes) {
+                writeRetryState(
+                    destDir,
+                    modelId,
+                    RetryState(lastBytes = currentPartBytes, noProgressAttempts = 0)
+                )
+                true
+            } else {
+                val nextAttempts = previous.noProgressAttempts + 1
+                if (nextAttempts <= MAX_NO_PROGRESS_RETRIES) {
+                    writeRetryState(
+                        destDir,
+                        modelId,
+                        RetryState(lastBytes = maxOf(previous.lastBytes, currentPartBytes), noProgressAttempts = nextAttempts)
+                    )
+                    true
+                } else {
+                    clearRetryState(destDir, modelId)
+                    false
+                }
+            }
+        }
+
+        internal fun isDiskIoException(error: Throwable): Boolean {
+            var current: Throwable? = error
+            var depth = 0
+            while (current != null && depth < 8) {
+                if (current is DiskIoFailure) return true
+                val msg = current.message?.lowercase().orEmpty()
+                if (msg.contains("no space left") ||
+                    msg.contains("enospc") ||
+                    msg.contains("disk full") ||
+                    msg.contains("read-only file system") ||
+                    msg.contains("erofs") ||
+                    msg.contains("permission denied") ||
+                    msg.contains("eacces") ||
+                    msg.contains("quota exceeded") ||
+                    msg.contains("file too large")
+                ) {
+                    return true
+                }
+                current = current.cause
+                depth++
+            }
+            return false
+        }
+
+        internal fun isNetworkIoException(error: Throwable): Boolean {
+            if (isDiskIoException(error)) return false
+            var current: Throwable? = error
+            var depth = 0
+            while (current != null && depth < 8) {
+                if (current is NetworkIoFailure ||
+                    current is java.net.UnknownHostException ||
+                    current is java.net.SocketTimeoutException ||
+                    current is java.net.ConnectException ||
+                    current is java.net.SocketException ||
+                    current is java.io.EOFException ||
+                    current is java.io.InterruptedIOException ||
+                    current is javax.net.ssl.SSLException ||
+                    current is java.net.ProtocolException
+                ) {
+                    return true
+                }
+                current = current.cause
+                depth++
+            }
+            return false
+        }
+
+        internal fun isRetryableHttpCode(code: Int): Boolean {
+            return code == 408 || code == 429 || code in 500..599
+        }
 
         internal fun lockForModel(modelId: String): Mutex {
             return modelLocks.computeIfAbsent(modelId) { Mutex() }
@@ -376,11 +532,12 @@ class ModelDownloadWorker(
         }
 
         /**
+         * Single shared installation implementation (caller MUST already hold [lockForModel]).
          * Verifies SHA-256, extracts into a temp directory inside destDir, validates required files,
-         * commits them atomically into destDir, writes installed.json atomically, and only then
-         * deletes the .part archive. Protected by the per-model mutex.
+         * commits them atomically into destDir, writes installed.json atomically, clears retry state,
+         * and only then deletes the .part archive.
          */
-        internal suspend fun installFromArchiveLocked(
+        internal suspend fun installFromArchiveUnlocked(
             model: SpeechModel,
             partFile: File,
             destDir: File,
@@ -388,34 +545,40 @@ class ModelDownloadWorker(
             isCancelled: () -> Boolean = { false },
             onShaMismatch: (() -> Unit)? = null,
             onPhaseInstalling: (suspend () -> Unit)? = null
-        ): Boolean {
-            return lockForModel(model.id).withLock {
-                if (isAlreadyInstalled()) {
-                    Log.i(TAG, "Modelo ${model.id} ya instalado al obtener cerrojo. Omitiendo instalación.")
-                    return@withLock true
-                }
+        ): ArchiveInstallResult {
+            if (isAlreadyInstalled()) {
+                Log.i(TAG, "Modelo ${model.id} ya instalado al obtener cerrojo. Omitiendo instalación.")
+                clearRetryState(destDir, model.id)
+                return ArchiveInstallResult.AlreadyInstalled
+            }
 
-                if (!destDir.exists()) {
-                    destDir.mkdirs()
-                }
-                cleanupStaleTempArtifacts(destDir)
-                onPhaseInstalling?.invoke()
+            if (!destDir.exists()) {
+                destDir.mkdirs()
+            }
+            cleanupStaleTempArtifacts(destDir)
+            onPhaseInstalling?.invoke()
 
-                val computedSha256 = calculateSha256(partFile, isCancelled = isCancelled)
-                if (!computedSha256.equals(model.sha256, ignoreCase = true)) {
-                    Log.e(TAG, "SHA-256 mismatch! Esperado: ${model.sha256}, Calculado: $computedSha256")
-                    partFile.delete()
-                    onShaMismatch?.invoke()
-                    return@withLock false
-                }
+            val computedSha256 = try {
+                calculateSha256(partFile, isCancelled = isCancelled)
+            } catch (e: java.io.IOException) {
+                throw DiskIoFailure(e)
+            }
+            if (!computedSha256.equals(model.sha256, ignoreCase = true)) {
+                Log.e(TAG, "SHA-256 mismatch! Esperado: ${model.sha256}, Calculado: $computedSha256")
+                partFile.delete()
+                clearRetryState(destDir, model.id)
+                onShaMismatch?.invoke()
+                return ArchiveInstallResult.ShaMismatch
+            }
 
-                val stagedDir = File(destDir, "$EXTRACT_TMP_PREFIX${System.nanoTime()}")
-                if (!stagedDir.mkdirs() && !stagedDir.isDirectory) {
-                    throw IllegalStateException("No se pudo crear carpeta temporal: ${stagedDir.absolutePath}")
-                }
+            val stagedDir = File(destDir, "$EXTRACT_TMP_PREFIX${System.nanoTime()}")
+            if (!stagedDir.mkdirs() && !stagedDir.isDirectory) {
+                throw IllegalStateException("No se pudo crear carpeta temporal: ${stagedDir.absolutePath}")
+            }
 
-                try {
-                    val extractedDir: String? = when {
+            try {
+                val extractedDir: String? = try {
+                    when {
                         model.type.equals("zip", ignoreCase = true) -> {
                             unzipSafely(partFile, stagedDir, isCancelled = isCancelled)
                         }
@@ -433,24 +596,28 @@ class ModelDownloadWorker(
                             null
                         }
                     }
+                } catch (e: java.io.IOException) {
+                    throw DiskIoFailure(e)
+                }
 
-                    if (isCancelled()) {
-                        throw CancellationException("Installation cancelled after extraction")
-                    }
+                if (isCancelled()) {
+                    throw CancellationException("Installation cancelled after extraction")
+                }
 
-                    val validationRoot = if (!extractedDir.isNullOrBlank()) {
-                        val sub = File(stagedDir, extractedDir)
-                        if (sub.exists() && sub.isDirectory) sub else stagedDir
-                    } else {
-                        stagedDir.listFiles()?.singleOrNull { it.isDirectory } ?: stagedDir
-                    }
+                val validationRoot = if (!extractedDir.isNullOrBlank()) {
+                    val sub = File(stagedDir, extractedDir)
+                    if (sub.exists() && sub.isDirectory) sub else stagedDir
+                } else {
+                    stagedDir.listFiles()?.singleOrNull { it.isDirectory } ?: stagedDir
+                }
 
-                    validateExtractedModel(model.id, validationRoot)
+                validateExtractedModel(model.id, validationRoot)
 
-                    if (isCancelled()) {
-                        throw CancellationException("Installation cancelled before commit")
-                    }
+                if (isCancelled()) {
+                    throw CancellationException("Installation cancelled before commit")
+                }
 
+                try {
                     commitStagedDirectory(stagedDir, destDir, extractedDir)
 
                     val markerJson = JSONObject().apply {
@@ -466,27 +633,64 @@ class ModelDownloadWorker(
                         }
                     }
                     writeMarkerAtomically(destDir, markerJson)
+                } catch (e: java.io.IOException) {
+                    throw DiskIoFailure(e)
+                }
 
-                    // Delete .part only after installed.json is atomically committed.
-                    partFile.delete()
-                    Log.i(TAG, "Modelo ${model.id} instalado satisfactoriamente con marcador installed.json")
-                    true
-                } finally {
-                    try {
-                        if (stagedDir.exists()) {
-                            stagedDir.deleteRecursively()
-                        }
-                    } catch (_: Exception) {
+                // Clear retry marker and delete .part only after installed.json is atomically committed.
+                clearRetryState(destDir, model.id)
+                partFile.delete()
+                Log.i(TAG, "Modelo ${model.id} instalado satisfactoriamente con marcador installed.json")
+                return ArchiveInstallResult.Installed
+            } finally {
+                try {
+                    if (stagedDir.exists()) {
+                        stagedDir.deleteRecursively()
                     }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        /**
+         * Locked entry point delegating to [installFromArchiveUnlocked] for tests that directly
+         * verify mutex serialization and extraction behaviour.
+         */
+        internal suspend fun installFromArchiveLocked(
+            model: SpeechModel,
+            partFile: File,
+            destDir: File,
+            isAlreadyInstalled: () -> Boolean,
+            isCancelled: () -> Boolean = { false },
+            onShaMismatch: (() -> Unit)? = null,
+            onPhaseInstalling: (suspend () -> Unit)? = null
+        ): Boolean {
+            return lockForModel(model.id).withLock {
+                when (
+                    installFromArchiveUnlocked(
+                        model = model,
+                        partFile = partFile,
+                        destDir = destDir,
+                        isAlreadyInstalled = isAlreadyInstalled,
+                        isCancelled = isCancelled,
+                        onShaMismatch = onShaMismatch,
+                        onPhaseInstalling = onPhaseInstalling
+                    )
+                ) {
+                    ArchiveInstallResult.AlreadyInstalled,
+                    ArchiveInstallResult.Installed -> true
+                    ArchiveInstallResult.ShaMismatch -> false
                 }
             }
         }
     }
 
-    private val httpClient = OkHttpClient.Builder()
+    private val defaultHttpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
+
+    private fun activeHttpClient(): OkHttpClient = httpClientOverride ?: defaultHttpClient
 
     private suspend fun isEnglishUi(): Boolean {
         return try {
@@ -497,12 +701,34 @@ class ModelDownloadWorker(
         }
     }
 
+    private fun handleRetryableFailure(
+        destDir: File,
+        modelId: String,
+        partFile: File,
+        reason: String,
+        isEn: Boolean
+    ): Result {
+        val currentBytes = if (partFile.exists()) partFile.length() else 0L
+        return if (recordRetryAndShouldRetry(destDir, modelId, currentBytes)) {
+            Log.w(TAG, "Error temporal descargando $modelId ($reason). Reintentando con .part ($currentBytes bytes).")
+            Result.retry()
+        } else {
+            val errorMsg = if (isEn) {
+                "Network error after $MAX_NO_PROGRESS_RETRIES retries without progress: $reason"
+            } else {
+                "Error de red tras $MAX_NO_PROGRESS_RETRIES reintentos sin avance: $reason"
+            }
+            Log.e(TAG, errorMsg)
+            Result.failure(workDataOf(KEY_ERROR to errorMsg))
+        }
+    }
+
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val modelId = inputData.getString(KEY_MODEL_ID)
             ?: return@withContext Result.failure(workDataOf(KEY_ERROR to "Model ID not provided"))
 
         val isEn = isEnglishUi()
-        val catalog = ModelDownloadManager.loadCatalog(context)
+        val catalog = catalogOverride ?: ModelDownloadManager.loadCatalog(context)
         val model = catalog.firstOrNull { it.id == modelId }
             ?: return@withContext Result.failure(
                 workDataOf(
@@ -522,6 +748,8 @@ class ModelDownloadWorker(
 
         val isCancelled: () -> Boolean = { isStopped || !coroutineContext.isActive }
         val notifId = NOTIFICATION_ID_BASE + Math.abs(model.id.hashCode() % 1000)
+        val destDir = ModelDownloadManager.getModelDirectory(context, model.id)
+        val partFile = File(destDir, "${model.id}.download.part")
 
         try {
             // Re-check before doing any heavy work or claiming the network.
@@ -534,26 +762,41 @@ class ModelDownloadWorker(
             lockForModel(modelId).withLock {
                 if (ModelDownloadManager.isModelDownloaded(context, modelId)) {
                     Log.i(TAG, "Modelo $modelId ya está instalado tras obtener cerrojo.")
+                    clearRetryState(destDir, modelId)
                     return@withLock Result.success()
                 }
 
                 // 1. Storage check: StatFs >= 2x model size
-                val destDir = ModelDownloadManager.getModelDirectory(context, model.id)
                 if (!destDir.exists()) {
                     destDir.mkdirs()
                 }
                 cleanupStaleTempArtifacts(destDir)
 
-                val statFs = StatFs(context.filesDir.absolutePath)
-                val availableBytes = statFs.availableBlocksLong * statFs.blockSizeLong
                 val requiredBytes = model.sizeBytes * 2
-                if (availableBytes < requiredBytes) {
+                val customStorageCheck = storageCheckOverride
+                val hasEnoughSpace = if (customStorageCheck != null) {
+                    customStorageCheck(context.filesDir, requiredBytes)
+                } else {
+                    val statFs = StatFs(context.filesDir.absolutePath)
+                    statFs.availableBlocksLong * statFs.blockSizeLong >= requiredBytes
+                }
+                if (!hasEnoughSpace) {
+                    clearRetryState(destDir, modelId)
                     val reqMb = requiredBytes / (1024 * 1024)
-                    val availMb = availableBytes / (1024 * 1024)
-                    val errorMsg = if (isEn) {
-                        "Insufficient disk space: ${availMb}MB available, at least ${reqMb}MB required (2x model size)."
+                    val errorMsg = if (customStorageCheck != null) {
+                        if (isEn) {
+                            "Insufficient disk space: at least ${reqMb}MB required (2x model size)."
+                        } else {
+                            "Espacio insuficiente en disco: se requieren al menos ${reqMb}MB (2x tamaño del modelo)."
+                        }
                     } else {
-                        "Espacio insuficiente en disco: ${availMb}MB disponibles, se requieren al menos ${reqMb}MB (2x tamaño del modelo)."
+                        val statFs = StatFs(context.filesDir.absolutePath)
+                        val availMb = (statFs.availableBlocksLong * statFs.blockSizeLong) / (1024 * 1024)
+                        if (isEn) {
+                            "Insufficient disk space: ${availMb}MB available, at least ${reqMb}MB required (2x model size)."
+                        } else {
+                            "Espacio insuficiente en disco: ${availMb}MB disponibles, se requieren al menos ${reqMb}MB (2x tamaño del modelo)."
+                        }
                     }
                     Log.e(TAG, errorMsg)
                     return@withLock Result.failure(workDataOf(KEY_ERROR to errorMsg))
@@ -567,237 +810,281 @@ class ModelDownloadWorker(
                     Log.w(TAG, "No se pudo establecer ForegroundInfo: ${e.message}")
                 }
 
-                val partFile = File(destDir, "${model.id}.download.part")
-                val existingBytes = if (partFile.exists()) partFile.length() else 0L
-
-                // 3. Prepare HTTP Request with Range support for resumption
-                val requestBuilder = Request.Builder().url(model.url)
-                val isResuming = existingBytes in 1 until model.sizeBytes
-                if (isResuming) {
-                    requestBuilder.header("Range", "bytes=$existingBytes-")
-                    Log.d(TAG, "Reanudando descarga de ${model.id} desde byte $existingBytes")
-                } else if (existingBytes >= model.sizeBytes) {
-                    Log.d(TAG, "Archivo .part ya tiene tamaño completo (${partFile.length()})")
-                }
-
+                // 3. Check existing .part and download with Range resume support
                 var needDownload = true
-                if (existingBytes == model.sizeBytes) {
-                    val existingSha = calculateSha256(partFile, isCancelled = isCancelled)
+                var forceFullDownload = false
+
+                val initialPartBytes = if (partFile.exists()) partFile.length() else 0L
+                if (initialPartBytes == model.sizeBytes && model.sizeBytes > 0L) {
+                    val existingSha = try {
+                        calculateSha256(partFile, isCancelled = isCancelled)
+                    } catch (e: java.io.IOException) {
+                        throw DiskIoFailure(e)
+                    }
                     if (existingSha.equals(model.sha256, ignoreCase = true)) {
                         Log.i(TAG, "Archivo .part existente ya completado con SHA-256 válido. Omitiendo descarga de red.")
                         needDownload = false
                     } else {
                         Log.w(TAG, "Archivo .part de tamaño completo pero SHA-256 corrupto. Reiniciando descarga.")
                         partFile.delete()
+                        clearRetryState(destDir, modelId)
+                        forceFullDownload = true
                     }
-                } else if (existingBytes > model.sizeBytes) {
-                    Log.w(TAG, "Archivo .part mayor al tamaño esperado ($existingBytes > ${model.sizeBytes}). Reiniciando.")
+                } else if (initialPartBytes > model.sizeBytes && model.sizeBytes > 0L) {
+                    Log.w(TAG, "Archivo .part mayor al tamaño esperado ($initialPartBytes > ${model.sizeBytes}). Reiniciando.")
                     partFile.delete()
+                    clearRetryState(destDir, modelId)
+                    forceFullDownload = true
                 }
 
                 if (needDownload) {
-                    setProgress(
-                        workDataOf(
-                            KEY_PHASE to PHASE_DOWNLOADING,
-                            KEY_PROGRESS to if (isResuming && model.sizeBytes > 0) {
-                                (existingBytes.toFloat() / model.sizeBytes.toFloat()).coerceIn(0f, 1f)
-                            } else 0f,
-                            KEY_DOWNLOADED_BYTES to if (isResuming) existingBytes else 0L,
-                            KEY_TOTAL_BYTES to model.sizeBytes
-                        )
-                    )
+                    for (rangeAttempt in 0..1) {
+                        val existingBytes = if (!forceFullDownload && partFile.exists()) partFile.length() else 0L
+                        val isResuming = existingBytes > 0L && (model.sizeBytes <= 0L || existingBytes < model.sizeBytes)
 
-                    val call = httpClient.newCall(requestBuilder.build())
-                    call.execute().use { response ->
-                        val responseCode = response.code
-                        val isPartial = responseCode == 206
-                        val isSuccess = responseCode == 200 || isPartial
-
-                        if (!isSuccess) {
-                            val errMsg = if (isEn) {
-                                "HTTP error $responseCode downloading ${model.name}"
-                            } else {
-                                "HTTP error $responseCode al descargar ${model.name}"
-                            }
-                            Log.e(TAG, errMsg)
-                            return@withLock Result.failure(workDataOf(KEY_ERROR to errMsg))
+                        val requestBuilder = Request.Builder().url(model.url)
+                        if (isResuming) {
+                            requestBuilder.header("Range", "bytes=$existingBytes-")
+                            Log.d(TAG, "Reanudando descarga de ${model.id} desde byte $existingBytes")
                         }
 
-                        val responseBody = response.body
-                            ?: return@withLock Result.failure(
-                                workDataOf(
-                                    KEY_ERROR to if (isEn) "Empty response body" else "Cuerpo de respuesta vacío"
-                                )
+                        setProgress(
+                            workDataOf(
+                                KEY_PHASE to PHASE_DOWNLOADING,
+                                KEY_PROGRESS to if (isResuming && model.sizeBytes > 0) {
+                                    (existingBytes.toFloat() / model.sizeBytes.toFloat()).coerceIn(0f, 1f)
+                                } else 0f,
+                                KEY_DOWNLOADED_BYTES to if (isResuming) existingBytes else 0L,
+                                KEY_TOTAL_BYTES to model.sizeBytes
                             )
+                        )
 
-                        val append = isPartial && isResuming
-                        val initialBytes = if (append) existingBytes else 0L
+                        val response = try {
+                            activeHttpClient().newCall(requestBuilder.build()).execute()
+                        } catch (e: java.io.IOException) {
+                            if (isDiskIoException(e)) throw DiskIoFailure(e) else throw NetworkIoFailure(e)
+                        }
 
-                        FileOutputStream(partFile, append).use { fileOut ->
-                            responseBody.byteStream().use { streamIn ->
-                                var lastProgressUpdate = System.currentTimeMillis()
-                                val buffer = ByteArray(32768)
-                                var totalDownloaded = initialBytes
-
-                                while (true) {
-                                    if (isCancelled()) {
-                                        Log.i(TAG, "Descarga detenida/cancelada. Se conserva .part para reanudar.")
-                                        throw CancellationException("Download cancelled")
+                        var restartWithoutRange = false
+                        response.use { resp ->
+                            val responseCode = resp.code
+                            when {
+                                responseCode == 416 -> {
+                                    if (partFile.exists() && partFile.length() == model.sizeBytes && model.sizeBytes > 0L) {
+                                        val existingSha = try {
+                                            calculateSha256(partFile, isCancelled = isCancelled)
+                                        } catch (e: java.io.IOException) {
+                                            throw DiskIoFailure(e)
+                                        }
+                                        if (existingSha.equals(model.sha256, ignoreCase = true)) {
+                                            needDownload = false
+                                            return@use
+                                        }
                                     }
-                                    val bytesRead = streamIn.read(buffer)
-                                    if (bytesRead == -1) break
-                                    if (isCancelled()) {
-                                        Log.i(TAG, "Descarga detenida/cancelada. Se conserva .part para reanudar.")
-                                        throw CancellationException("Download cancelled")
-                                    }
-
-                                    fileOut.write(buffer, 0, bytesRead)
-                                    totalDownloaded += bytesRead
-
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastProgressUpdate > 300 || totalDownloaded == model.sizeBytes) {
-                                        lastProgressUpdate = now
-                                        val progressRatio = if (model.sizeBytes > 0L) {
-                                            (totalDownloaded.toFloat() / model.sizeBytes.toFloat()).coerceIn(0f, 1f)
-                                        } else 0f
-                                        setProgress(
-                                            workDataOf(
-                                                KEY_PHASE to PHASE_DOWNLOADING,
-                                                KEY_PROGRESS to progressRatio,
-                                                KEY_DOWNLOADED_BYTES to totalDownloaded,
-                                                KEY_TOTAL_BYTES to model.sizeBytes
-                                            )
+                                    Log.w(TAG, "Servidor respondió HTTP 416 para ${model.id}. Reiniciando .part desde byte 0.")
+                                    partFile.delete()
+                                    clearRetryState(destDir, modelId)
+                                    forceFullDownload = true
+                                    if (rangeAttempt == 0) {
+                                        restartWithoutRange = true
+                                    } else {
+                                        return@withLock handleRetryableFailure(
+                                            destDir = destDir,
+                                            modelId = modelId,
+                                            partFile = partFile,
+                                            reason = "HTTP 416",
+                                            isEn = isEn
                                         )
-                                        try {
-                                            val percent = (progressRatio * 100).toInt()
-                                            setForeground(
-                                                createForegroundInfo(
-                                                    notifId,
-                                                    model.name,
-                                                    percent,
-                                                    isInstalling = false,
-                                                    isEn = isEn
-                                                )
-                                            )
-                                        } catch (_: Exception) {
+                                    }
+                                }
+                                isRetryableHttpCode(responseCode) -> {
+                                    return@withLock handleRetryableFailure(
+                                        destDir = destDir,
+                                        modelId = modelId,
+                                        partFile = partFile,
+                                        reason = "HTTP $responseCode",
+                                        isEn = isEn
+                                    )
+                                }
+                                responseCode != 200 && responseCode != 206 -> {
+                                    clearRetryState(destDir, modelId)
+                                    val errMsg = if (isEn) {
+                                        "HTTP error $responseCode downloading ${model.name}"
+                                    } else {
+                                        "Error HTTP $responseCode al descargar ${model.name}"
+                                    }
+                                    Log.e(TAG, errMsg)
+                                    return@withLock Result.failure(workDataOf(KEY_ERROR to errMsg))
+                                }
+                                else -> {
+                                    val responseBody = resp.body
+                                        ?: return@withLock handleRetryableFailure(
+                                            destDir = destDir,
+                                            modelId = modelId,
+                                            partFile = partFile,
+                                            reason = if (isEn) "Empty response body" else "Cuerpo de respuesta vacío",
+                                            isEn = isEn
+                                        )
+
+                                    val isPartial = responseCode == 206
+                                    val append = isPartial && isResuming
+                                    val initialBytes = if (append) existingBytes else 0L
+
+                                    if (!append && isResuming) {
+                                        Log.i(TAG, "Servidor ignoró Range (HTTP 200). Reiniciando .part desde byte 0.")
+                                        clearRetryState(destDir, modelId)
+                                    }
+
+                                    val fileOut = try {
+                                        FileOutputStream(partFile, append)
+                                    } catch (e: java.io.IOException) {
+                                        throw DiskIoFailure(e)
+                                    }
+
+                                    fileOut.use { out ->
+                                        responseBody.byteStream().use { streamIn ->
+                                            var lastProgressUpdate = System.currentTimeMillis()
+                                            val buffer = ByteArray(32768)
+                                            var totalDownloaded = initialBytes
+
+                                            while (true) {
+                                                if (isCancelled()) {
+                                                    Log.i(TAG, "Descarga detenida/cancelada. Se conserva .part para reanudar.")
+                                                    throw CancellationException("Download cancelled")
+                                                }
+                                                val bytesRead = try {
+                                                    streamIn.read(buffer)
+                                                } catch (e: java.io.IOException) {
+                                                    if (isDiskIoException(e)) throw DiskIoFailure(e) else throw NetworkIoFailure(e)
+                                                }
+                                                if (bytesRead == -1) break
+                                                if (isCancelled()) {
+                                                    Log.i(TAG, "Descarga detenida/cancelada. Se conserva .part para reanudar.")
+                                                    throw CancellationException("Download cancelled")
+                                                }
+
+                                                try {
+                                                    out.write(buffer, 0, bytesRead)
+                                                } catch (e: java.io.IOException) {
+                                                    throw DiskIoFailure(e)
+                                                }
+                                                totalDownloaded += bytesRead
+
+                                                val now = System.currentTimeMillis()
+                                                if (now - lastProgressUpdate > 300 || totalDownloaded == model.sizeBytes) {
+                                                    lastProgressUpdate = now
+                                                    val progressRatio = if (model.sizeBytes > 0L) {
+                                                        (totalDownloaded.toFloat() / model.sizeBytes.toFloat()).coerceIn(0f, 1f)
+                                                    } else 0f
+                                                    setProgress(
+                                                        workDataOf(
+                                                            KEY_PHASE to PHASE_DOWNLOADING,
+                                                            KEY_PROGRESS to progressRatio,
+                                                            KEY_DOWNLOADED_BYTES to totalDownloaded,
+                                                            KEY_TOTAL_BYTES to model.sizeBytes
+                                                        )
+                                                    )
+                                                    try {
+                                                        val percent = (progressRatio * 100).toInt()
+                                                        setForeground(
+                                                            createForegroundInfo(
+                                                                notifId,
+                                                                model.name,
+                                                                percent,
+                                                                isInstalling = false,
+                                                                isEn = isEn
+                                                            )
+                                                        )
+                                                    } catch (_: Exception) {
+                                                    }
+                                                }
+                                            }
+                                            try {
+                                                out.flush()
+                                            } catch (e: java.io.IOException) {
+                                                throw DiskIoFailure(e)
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+
+                        if (!restartWithoutRange) {
+                            break
+                        }
                     }
                 }
 
-                // 4. Verify SHA-256, extract into temp folder inside destDir, validate, commit atomically.
-                setProgress(
-                    workDataOf(
-                        KEY_PHASE to PHASE_INSTALLING,
-                        KEY_PROGRESS to 1f,
-                        KEY_DOWNLOADED_BYTES to model.sizeBytes,
-                        KEY_TOTAL_BYTES to model.sizeBytes
-                    )
-                )
-                try {
-                    setForeground(createForegroundInfo(notifId, model.name, 100, isInstalling = true, isEn = isEn))
-                } catch (_: Exception) {
-                }
-
-                val computedSha256 = calculateSha256(partFile, isCancelled = isCancelled)
-                if (!computedSha256.equals(model.sha256, ignoreCase = true)) {
-                    Log.e(TAG, "SHA-256 mismatch! Esperado: ${model.sha256}, Calculado: $computedSha256")
-                    partFile.delete()
-                    return@withLock Result.failure(
-                        workDataOf(
-                            KEY_ERROR to if (isEn) {
-                                "Integrity error: SHA-256 checksum does not match."
-                            } else {
-                                "Error de integridad: el checksum SHA-256 no coincide."
-                            }
+                // 4. Shared unlocked installation path (mutex already held above).
+                val installResult = installFromArchiveUnlocked(
+                    model = model,
+                    partFile = partFile,
+                    destDir = destDir,
+                    isAlreadyInstalled = { ModelDownloadManager.isModelDownloaded(context, modelId) },
+                    isCancelled = isCancelled,
+                    onPhaseInstalling = {
+                        setProgress(
+                            workDataOf(
+                                KEY_PHASE to PHASE_INSTALLING,
+                                KEY_PROGRESS to 1f,
+                                KEY_DOWNLOADED_BYTES to model.sizeBytes,
+                                KEY_TOTAL_BYTES to model.sizeBytes
+                            )
                         )
-                    )
-                }
-
-                val stagedDir = File(destDir, "$EXTRACT_TMP_PREFIX${System.nanoTime()}")
-                if (!stagedDir.mkdirs() && !stagedDir.isDirectory) {
-                    throw IllegalStateException("No se pudo crear carpeta temporal: ${stagedDir.absolutePath}")
-                }
-
-                try {
-                    val extractedDir: String? = when {
-                        model.type.equals("zip", ignoreCase = true) -> {
-                            unzipSafely(partFile, stagedDir, isCancelled = isCancelled)
+                        try {
+                            setForeground(createForegroundInfo(notifId, model.name, 100, isInstalling = true, isEn = isEn))
+                        } catch (_: Exception) {
                         }
-                        model.type.equals("tar.bz2", ignoreCase = true) ||
-                            model.url.endsWith(".tar.bz2", ignoreCase = true) -> {
-                            untarBz2Safely(partFile, stagedDir, isCancelled = isCancelled)
-                        }
-                        else -> {
-                            val stagedSingle = File(stagedDir, "${model.id}.model")
-                            FileInputStream(partFile).use { input ->
-                                FileOutputStream(stagedSingle).use { output ->
-                                    copyStreamWithCancellation(input, output, isCancelled = isCancelled)
+                    }
+                )
+
+                when (installResult) {
+                    ArchiveInstallResult.ShaMismatch -> {
+                        Result.failure(
+                            workDataOf(
+                                KEY_ERROR to if (isEn) {
+                                    "Integrity error: SHA-256 checksum does not match."
+                                } else {
+                                    "Error de integridad: el checksum SHA-256 no coincide."
                                 }
-                            }
-                            null
+                            )
+                        )
+                    }
+                    ArchiveInstallResult.AlreadyInstalled,
+                    ArchiveInstallResult.Installed -> {
+                        if (installResult is ArchiveInstallResult.Installed) {
+                            showCompletionNotification(notifId, model.name, isEn)
                         }
-                    }
-
-                    if (isCancelled()) {
-                        throw CancellationException("Installation cancelled after extraction")
-                    }
-
-                    val validationRoot = if (!extractedDir.isNullOrBlank()) {
-                        val sub = File(stagedDir, extractedDir)
-                        if (sub.exists() && sub.isDirectory) sub else stagedDir
-                    } else {
-                        stagedDir.listFiles()?.singleOrNull { it.isDirectory } ?: stagedDir
-                    }
-                    validateExtractedModel(model.id, validationRoot)
-
-                    if (isCancelled()) {
-                        throw CancellationException("Installation cancelled before commit")
-                    }
-
-                    commitStagedDirectory(stagedDir, destDir, extractedDir)
-
-                    val markerJson = JSONObject().apply {
-                        put("id", model.id)
-                        put("name", model.name)
-                        put("category", model.category)
-                        put("sha256", computedSha256)
-                        put("sizeBytes", model.sizeBytes)
-                        put("installedAt", System.currentTimeMillis())
-                        put("type", model.type)
-                        if (!extractedDir.isNullOrBlank()) {
-                            put("extractedDir", extractedDir)
-                        }
-                    }
-                    writeMarkerAtomically(destDir, markerJson)
-
-                    partFile.delete()
-                    Log.i(TAG, "Modelo ${model.id} instalado satisfactoriamente con marcador installed.json")
-                } finally {
-                    try {
-                        if (stagedDir.exists()) {
-                            stagedDir.deleteRecursively()
-                        }
-                    } catch (_: Exception) {
+                        Result.success()
                     }
                 }
-
-                showCompletionNotification(notifId, model.name, isEn)
-                Result.success()
             }
         } catch (e: CancellationException) {
             Log.i(TAG, "Descarga/instalación cancelada para ${model.id}. Se conserva .part para reanudar.")
             throw e
+        } catch (e: NetworkIoFailure) {
+            val detail = e.cause?.localizedMessage ?: e.localizedMessage ?: "Network error"
+            handleRetryableFailure(destDir, model.id, partFile, detail, isEn)
+        } catch (e: DiskIoFailure) {
+            clearRetryState(destDir, model.id)
+            val detail = e.cause?.localizedMessage ?: e.localizedMessage
+                ?: if (isEn) "Disk write error" else "Error de escritura en disco"
+            Log.e(TAG, "Error de disco descargando o instalando ${model.id}: $detail", e)
+            Result.failure(workDataOf(KEY_ERROR to detail))
         } catch (e: Exception) {
-            Log.e(TAG, "Error durante la descarga o procesamiento del modelo ${model.id}", e)
-            Result.failure(
-                workDataOf(
-                    KEY_ERROR to (e.localizedMessage ?: if (isEn) "Unknown error" else "Error desconocido")
+            if (isNetworkIoException(e)) {
+                val detail = e.localizedMessage ?: "Network error"
+                handleRetryableFailure(destDir, model.id, partFile, detail, isEn)
+            } else {
+                clearRetryState(destDir, model.id)
+                Log.e(TAG, "Error durante la descarga o procesamiento del modelo ${model.id}", e)
+                Result.failure(
+                    workDataOf(
+                        KEY_ERROR to (e.localizedMessage ?: if (isEn) "Unknown error" else "Error desconocido")
+                    )
                 )
-            )
+            }
         }
     }
 

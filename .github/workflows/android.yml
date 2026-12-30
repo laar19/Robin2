@@ -52,6 +52,39 @@ jobs:
             exit 1
           fi
 
+      - name: Cache Robolectric android-all artifact
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-android-all-16-13921718-i7
+
+      - name: Prefetch & verify Robolectric android-all-instrumented 16
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_URL="https://repo1.maven.org/maven2/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7"
+          DEST_DIR="$HOME/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7"
+          mkdir -p "$DEST_DIR"
+          for ARTIFACT in \
+            "android-all-instrumented-16-robolectric-13921718-i7.pom" \
+            "android-all-instrumented-16-robolectric-13921718-i7.jar"; do
+            TARGET="$DEST_DIR/$ARTIFACT"
+            CHECKSUM="$DEST_DIR/$ARTIFACT.sha512"
+            if [ ! -f "$CHECKSUM" ]; then
+              curl -fL --retry 5 --retry-all-errors --retry-delay 5 \
+                -o "$CHECKSUM" "$BASE_URL/$ARTIFACT.sha512"
+            fi
+            EXPECTED="$(tr -d '[:space:]' < "$CHECKSUM")"
+            if [ -f "$TARGET" ] && echo "$EXPECTED  $TARGET" | sha512sum -c -; then
+              echo "Verified cached $ARTIFACT"
+              continue
+            fi
+            rm -f "$TARGET"
+            curl -fL --retry 5 --retry-all-errors --retry-delay 5 \
+              -o "$TARGET" "$BASE_URL/$ARTIFACT"
+            echo "$EXPECTED  $TARGET" | sha512sum -c -
+          done
+
       - name: Set up Gradle & Cache
         uses: gradle/actions/setup-gradle@v4
 

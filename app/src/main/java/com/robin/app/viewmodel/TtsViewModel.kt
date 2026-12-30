@@ -108,11 +108,10 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
                     modelStatesMap.value = updated
                     checkPiperStatus()
                     when (state.status) {
-                        DownloadStatus.WAITING_FOR_WIFI -> {
-                            hasCustomStatus = true
-                            _statusLabel.value = ModelDownloadManager.formatDownloadProgressLabel(state, uiLanguage.value)
-                        }
-                        DownloadStatus.DOWNLOADING, DownloadStatus.INSTALLING -> {
+                        DownloadStatus.WAITING_FOR_WIFI,
+                        DownloadStatus.RETRYING,
+                        DownloadStatus.DOWNLOADING,
+                        DownloadStatus.INSTALLING -> {
                             hasCustomStatus = true
                             _statusLabel.value = ModelDownloadManager.formatDownloadProgressLabel(state, uiLanguage.value)
                         }
@@ -122,6 +121,8 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
                                     _statusLabel.value.startsWith("Descargando") ||
                                     _statusLabel.value.startsWith("Installing") ||
                                     _statusLabel.value.startsWith("Instalando") ||
+                                    _statusLabel.value.startsWith("Retrying") ||
+                                    _statusLabel.value.startsWith("Reintentando") ||
                                     _statusLabel.value.startsWith("Waiting") ||
                                     _statusLabel.value.startsWith("Esperando")
                                 )

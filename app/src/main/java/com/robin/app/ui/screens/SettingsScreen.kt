@@ -364,7 +364,8 @@ fun SettingsScreen(
                                 }
                             } else {
                                 val btnLabel = when (downloadStatus) {
-                                    DownloadStatus.INSTALLING -> ModelDownloadManager.formatDownloadProgressLabel(modelState, uiLanguage)
+                                    DownloadStatus.INSTALLING,
+                                    DownloadStatus.RETRYING,
                                     DownloadStatus.DOWNLOADING -> ModelDownloadManager.formatDownloadProgressLabel(modelState, uiLanguage)
                                     DownloadStatus.WAITING_FOR_WIFI -> if (isEn) "Waiting for Wi-Fi" else "Esperando Wi-Fi"
                                     else -> if (isEn) "Download" else "Descargar"

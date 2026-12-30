@@ -15,6 +15,7 @@ enum class SttStatus {
     DOWNLOADING,
     INSTALLING,
     WAITING_FOR_WIFI,
+    RETRYING,
     DECODING,
     CANCELLED,
     NO_SPEECH,

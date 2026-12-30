@@ -270,14 +270,27 @@ class SttViewModel @JvmOverloads constructor(
                         DownloadStatus.WAITING_FOR_WIFI -> {
                             if (_sttStatus.value == SttStatus.DOWNLOADING ||
                                 _sttStatus.value == SttStatus.INSTALLING ||
+                                _sttStatus.value == SttStatus.RETRYING ||
                                 _sttStatus.value == SttStatus.IDLE
                             ) {
                                 _statusDetail.value = null
                                 _sttStatus.value = SttStatus.WAITING_FOR_WIFI
                             }
                         }
+                        DownloadStatus.RETRYING -> {
+                            if (_sttStatus.value == SttStatus.WAITING_FOR_WIFI ||
+                                _sttStatus.value == SttStatus.DOWNLOADING ||
+                                _sttStatus.value == SttStatus.INSTALLING ||
+                                _sttStatus.value == SttStatus.RETRYING ||
+                                _sttStatus.value == SttStatus.IDLE
+                            ) {
+                                _statusDetail.value = null
+                                _sttStatus.value = SttStatus.RETRYING
+                            }
+                        }
                         DownloadStatus.DOWNLOADING -> {
                             if (_sttStatus.value == SttStatus.WAITING_FOR_WIFI ||
+                                _sttStatus.value == SttStatus.RETRYING ||
                                 _sttStatus.value == SttStatus.IDLE ||
                                 _sttStatus.value == SttStatus.DOWNLOADING
                             ) {
@@ -288,6 +301,7 @@ class SttViewModel @JvmOverloads constructor(
                         }
                         DownloadStatus.INSTALLING -> {
                             if (_sttStatus.value == SttStatus.WAITING_FOR_WIFI ||
+                                _sttStatus.value == SttStatus.RETRYING ||
                                 _sttStatus.value == SttStatus.IDLE ||
                                 _sttStatus.value == SttStatus.DOWNLOADING ||
                                 _sttStatus.value == SttStatus.INSTALLING
@@ -299,6 +313,7 @@ class SttViewModel @JvmOverloads constructor(
                         DownloadStatus.INSTALLED -> {
                             if (_sttStatus.value == SttStatus.DOWNLOADING ||
                                 _sttStatus.value == SttStatus.INSTALLING ||
+                                _sttStatus.value == SttStatus.RETRYING ||
                                 _sttStatus.value == SttStatus.WAITING_FOR_WIFI
                             ) {
                                 _statusDetail.value = null
@@ -712,7 +727,7 @@ class SttViewModel @JvmOverloads constructor(
                 _sttStatus.value = newStatus
                 closeStreamingSession(session)
             }
-            SttStatus.DOWNLOADING, SttStatus.INSTALLING, SttStatus.WAITING_FOR_WIFI, SttStatus.DECODING -> {
+            SttStatus.DOWNLOADING, SttStatus.INSTALLING, SttStatus.WAITING_FOR_WIFI, SttStatus.RETRYING, SttStatus.DECODING -> {
                 _sttStatus.value = newStatus
                 _isListening.value = false
             }

@@ -307,6 +307,7 @@ fun SttScreen(
                         } else {
                             val voskBtnLabel = when (voskState) {
                                 DownloadStatus.WAITING_FOR_WIFI,
+                                DownloadStatus.RETRYING,
                                 DownloadStatus.DOWNLOADING,
                                 DownloadStatus.INSTALLING -> ModelDownloadManager.formatDownloadProgressLabel(voskModelState, uiLanguage)
                                 else -> if (uiLanguage == "en") "Download Vosk ($currentLanguage)" else "Descargar Vosk ($currentLanguage)"
@@ -342,6 +343,7 @@ fun SttScreen(
                         } else {
                             val whisperBtnLabel = when (whisperState) {
                                 DownloadStatus.WAITING_FOR_WIFI,
+                                DownloadStatus.RETRYING,
                                 DownloadStatus.DOWNLOADING,
                                 DownloadStatus.INSTALLING -> ModelDownloadManager.formatDownloadProgressLabel(whisperModelState, uiLanguage)
                                 else -> if (uiLanguage == "en") "Download Whisper Tiny" else "Descargar Whisper Tiny"
@@ -603,6 +605,7 @@ fun formatSttStatusLabel(status: SttStatus, detail: String?, uiLanguage: String)
         }
         SttStatus.INSTALLING -> if (isEn) "Installing..." else "Instalando..."
         SttStatus.WAITING_FOR_WIFI -> if (isEn) "Waiting for Wi-Fi" else "Esperando Wi-Fi"
+        SttStatus.RETRYING -> if (isEn) "Retrying..." else "Reintentando..."
         SttStatus.DECODING -> if (detail != null) {
             if (isEn) "Decoding ($detail)..." else "Decodificando ($detail)..."
         } else {

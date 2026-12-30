@@ -97,6 +97,10 @@ fun SystemAccessScreen(
                     "Persistent on-screen microphone bubble to record and inject text directly anywhere."
                 else
                     "Burbuja flotante de micrófono persistente para grabar e inyectar texto donde sea.",
+                note = if (uiLanguage == "en")
+                    "Without the accessibility service, Robin cannot detect password fields and dictated text is copied to the clipboard."
+                else
+                    "Sin el servicio de accesibilidad, Robin no puede detectar los campos de contraseña y el texto dictado se copia al portapapeles.",
                 buttonText = if (uiLanguage == "en") "Launch Floating Widget" else "Lanzar Widget Flotante",
                 onClick = {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
@@ -202,6 +206,7 @@ fun SystemCard(
     title: String,
     description: String,
     buttonText: String,
+    note: String? = null,
     buttonTestTag: String? = null,
     onClick: () -> Unit
 ) {
@@ -224,6 +229,10 @@ fun SystemCard(
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (note != null) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             Spacer(modifier = Modifier.height(12.dp))
             Button(
                 onClick = onClick,

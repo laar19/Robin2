@@ -59,6 +59,13 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
         const val ACTION_STOP = "com.robin.app.speech.floating.STOP"
         internal const val SENSITIVE_PREVIEW_MASK = "Campo sensible (oculto)"
 
+        internal fun passwordBlockedMessage(uiLanguage: String): String =
+            if (uiLanguage == "en") {
+                "Password field: not saved or copied"
+            } else {
+                "Campo de contraseña: no se guardó ni se copió"
+            }
+
         @Volatile
         var isServiceRunning: Boolean = false
             private set
@@ -89,6 +96,8 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
     private var isListening = false
     private var speechStartTime: Long = 0
     private var isSensitiveSession = false
+    @Volatile
+    private var cachedUiLanguage: String = "es"
 
     // Views
     private lateinit var bubbleLayout: FrameLayout
@@ -101,12 +110,36 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
     internal var settingsRepoOverride: SettingsRepository? = null
     internal var transcriptionRepoOverride: TranscriptionRepository? = null
 
+    internal fun getStatusTextForTest(): String =
+        if (::statusText.isInitialized) statusText.text.toString() else ""
+
+    internal fun getLiveTextForTest(): String =
+        if (::liveText.isInitialized) liveText.text.toString() else ""
+
+    internal fun setUiLanguageForTest(lang: String) {
+        cachedUiLanguage = lang
+    }
+
+    private fun refreshUiLanguageAsync() {
+        serviceScope.launch {
+            try {
+                val settingsRepo = settingsRepoOverride
+                    ?: (application as? RobinApplication)?.container?.settingsRepository
+                    ?: return@launch
+                cachedUiLanguage = settingsRepo.userSettingsFlow.first().uiLanguage
+            } catch (_: Exception) {
+                // Keep previous cached language
+            }
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         isServiceRunning = true
         speechHelper = OnDeviceSpeechRecognizerHelper(this, this)
+        refreshUiLanguageAsync()
         startForegroundNotification()
         setupFloatingWindow()
     }
@@ -317,6 +350,7 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
             updateBubbleState(false)
         } else {
             isSensitiveSession = VoiceAccessibilityService.isFocusedNodePassword()
+            refreshUiLanguageAsync()
             speechStartTime = System.currentTimeMillis()
             updateBubbleState(true)
             if (::cardLayout.isInitialized) cardLayout.visibility = View.VISIBLE
@@ -342,12 +376,16 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
 
     // OnDeviceSpeechRecognizerHelper.Listener
     override fun onReadyForSpeech() {
-        statusText.text = "Listo para escuchar"
-        statusText.setTextColor(Color.parseColor("#4ADE80"))
+        if (::statusText.isInitialized) {
+            statusText.text = "Listo para escuchar"
+            statusText.setTextColor(Color.parseColor("#4ADE80"))
+        }
     }
 
     override fun onBeginningOfSpeech() {
-        statusText.text = "Grabando audio..."
+        if (::statusText.isInitialized) {
+            statusText.text = "Grabando audio..."
+        }
     }
 
     override fun onRmsChanged(rmsdB: Float) {
@@ -372,8 +410,13 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
                 liveText.text = if (isPassword) SENSITIVE_PREVIEW_MASK else finalText
             }
             if (::statusText.isInitialized) {
-                statusText.text = "¡Transcripción completada!"
-                statusText.setTextColor(Color.parseColor("#4ADE80"))
+                if (isPassword) {
+                    statusText.text = passwordBlockedMessage(cachedUiLanguage)
+                    statusText.setTextColor(Color.parseColor("#F59E0B"))
+                } else {
+                    statusText.text = "¡Transcripción completada!"
+                    statusText.setTextColor(Color.parseColor("#4ADE80"))
+                }
             }
             handleCompletedTranscription(finalText, isPassword)
         }
@@ -411,6 +454,10 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
         if (isPasswordFieldOverride) {
             if (::liveText.isInitialized) {
                 liveText.text = SENSITIVE_PREVIEW_MASK
+            }
+            if (::statusText.isInitialized) {
+                statusText.text = passwordBlockedMessage(cachedUiLanguage)
+                statusText.setTextColor(Color.parseColor("#F59E0B"))
             }
             Log.d(TAG, "Skipping clipboard copy, toast text, and history save: focused field is password")
             return

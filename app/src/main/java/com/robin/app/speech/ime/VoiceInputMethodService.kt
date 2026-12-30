@@ -15,6 +15,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.ImageButton
@@ -39,6 +40,7 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
 
     companion object {
         internal const val SENSITIVE_PREVIEW_MASK = "Campo sensible (oculto)"
+        internal const val FIELD_CHANGED_WARNING = "Cambiaste de campo: texto no insertado"
 
         fun isSensitiveEditorInfo(editorInfo: EditorInfo?): Boolean {
             if (editorInfo == null) return false
@@ -54,6 +56,15 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
                 (editorInfo.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
             return isPassword || isNumberPassword || noPersonalizedLearning
         }
+
+        internal fun isSameField(start: EditorInfo?, current: EditorInfo?): Boolean {
+            if (start == null && current == null) return true
+            if (start == null || current == null) return false
+            return start.packageName == current.packageName &&
+                start.fieldId == current.fieldId &&
+                start.fieldName == current.fieldName &&
+                start.inputType == current.inputType
+        }
     }
 
     private val TAG = "VoiceIME"
@@ -61,6 +72,11 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
     private var isListening = false
     private var speechStartTime: Long = 0
     private var isSensitiveSession: Boolean = false
+    private var hasActiveSession: Boolean = false
+    private var sessionFieldChanged: Boolean = false
+    private var hasActiveComposingText: Boolean = false
+    private var sessionInputConnection: InputConnection? = null
+    private var sessionEditorInfo: EditorInfo? = null
 
     // UI elements
     private lateinit var statusText: TextView
@@ -74,9 +90,47 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
     internal var settingsRepoOverride: SettingsRepository? = null
     internal var transcriptionRepoOverride: TranscriptionRepository? = null
     internal var editorInfoOverride: (() -> EditorInfo?)? = null
+    internal var inputConnectionOverride: (() -> InputConnection?)? = null
 
     internal fun getPreviewTextForTest(): String =
         if (::previewText.isInitialized) previewText.text.toString() else ""
+
+    internal fun getStatusTextForTest(): String =
+        if (::statusText.isInitialized) statusText.text.toString() else ""
+
+    private fun activeEditorInfo(): EditorInfo? =
+        editorInfoOverride?.invoke() ?: currentInputEditorInfo
+
+    private fun activeInputConnection(): InputConnection? =
+        inputConnectionOverride?.invoke() ?: currentInputConnection
+
+    private fun hasFieldChanged(): Boolean {
+        if (!hasActiveSession) return false
+        if (sessionFieldChanged) return true
+        val currentIc = activeInputConnection()
+        val currentInfo = activeEditorInfo()
+        if (sessionInputConnection != null && currentIc !== sessionInputConnection) return true
+        if (!isSameField(sessionEditorInfo, currentInfo)) return true
+        if (!isSensitiveSession && isSensitiveEditorInfo(currentInfo)) return true
+        return false
+    }
+
+    private fun clearSessionState() {
+        hasActiveSession = false
+        sessionFieldChanged = false
+        hasActiveComposingText = false
+        sessionInputConnection = null
+        sessionEditorInfo = null
+        isSensitiveSession = false
+    }
+
+    private fun clearComposingIfActive(ic: InputConnection?) {
+        if (hasActiveComposingText) {
+            ic?.setComposingText("", 1)
+            ic?.finishComposingText()
+            hasActiveComposingText = false
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -304,7 +358,13 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
             speechHelper?.stopListening()
             updateUiListening(false)
         } else {
-            val activeInfo = editorInfoOverride?.invoke() ?: currentInputEditorInfo
+            val activeInfo = activeEditorInfo()
+            val activeIc = activeInputConnection()
+            sessionEditorInfo = activeInfo
+            sessionInputConnection = activeIc
+            hasActiveSession = true
+            sessionFieldChanged = false
+            hasActiveComposingText = false
             isSensitiveSession = isSensitiveEditorInfo(activeInfo)
             speechStartTime = System.currentTimeMillis()
             updateUiListening(true)
@@ -315,6 +375,13 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
                 previewText.text = if (isSensitiveSession) SENSITIVE_PREVIEW_MASK else "Escuchando..."
             }
             speechHelper?.startListening()
+        }
+    }
+
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        if (hasActiveSession && !restarting) {
+            sessionFieldChanged = true
         }
     }
 
@@ -342,12 +409,16 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
 
     // OnDeviceSpeechRecognizerHelper.Listener implementations
     override fun onReadyForSpeech() {
-        statusText.text = "¡Habla ahora!"
-        statusText.setTextColor(Color.parseColor("#4ADE80"))
+        if (::statusText.isInitialized) {
+            statusText.text = "¡Habla ahora!"
+            statusText.setTextColor(Color.parseColor("#4ADE80"))
+        }
     }
 
     override fun onBeginningOfSpeech() {
-        statusText.text = "Detectando audio..."
+        if (::statusText.isInitialized) {
+            statusText.text = "Detectando audio..."
+        }
     }
 
     override fun onRmsChanged(rmsdB: Float) {
@@ -364,44 +435,81 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
         if (::previewText.isInitialized) {
             previewText.text = if (isSensitiveSession) SENSITIVE_PREVIEW_MASK else fullText
         }
-        // Use composing text to stream directly into the active field without repeating words
-        currentInputConnection?.setComposingText(fullText, 1)
+        if (hasFieldChanged()) {
+            return
+        }
+        val ic = activeInputConnection()
+        if (ic != null) {
+            ic.setComposingText(fullText, 1)
+            hasActiveComposingText = true
+        }
     }
 
     override fun onFinalResult(finalText: String) {
         updateUiListening(false)
         val sensitive = isSensitiveSession
-        isSensitiveSession = false
-        if (finalText.isNotBlank()) {
+        val fieldChanged = hasFieldChanged()
+        val ic = activeInputConnection()
+        val trimmed = finalText.trim()
+
+        if (trimmed.isNotEmpty()) {
             if (::previewText.isInitialized) {
-                previewText.text = if (sensitive) SENSITIVE_PREVIEW_MASK else finalText
+                previewText.text = if (sensitive) SENSITIVE_PREVIEW_MASK else trimmed
             }
-            currentInputConnection?.finishComposingText()
-            currentInputConnection?.commitText(" ", 1)
+            if (fieldChanged) {
+                if (::statusText.isInitialized) {
+                    statusText.text = FIELD_CHANGED_WARNING
+                    statusText.setTextColor(Color.parseColor("#F59E0B"))
+                }
+            } else {
+                ic?.commitText("$trimmed ", 1)
+                hasActiveComposingText = false
+            }
 
             val durationSecs = ((System.currentTimeMillis() - speechStartTime) / 1000).coerceAtLeast(1)
-            saveTranscriptionToRoom(finalText, durationSecs, sensitive)
+            saveTranscriptionToRoom(trimmed, durationSecs, sensitive)
+        } else {
+            if (!fieldChanged) {
+                clearComposingIfActive(ic)
+            }
         }
+        clearSessionState()
     }
 
     override fun onError(errorCode: Int, errorMsg: String, fallbackText: String) {
         updateUiListening(false)
         val sensitive = isSensitiveSession
-        isSensitiveSession = false
+        val fieldChanged = hasFieldChanged()
+        val ic = activeInputConnection()
+        val trimmed = fallbackText.trim()
+
         if (::statusText.isInitialized) {
-            statusText.text = errorMsg
-            statusText.setTextColor(Color.parseColor("#EF4444"))
+            statusText.text = if (trimmed.isNotEmpty() && fieldChanged) {
+                FIELD_CHANGED_WARNING
+            } else {
+                errorMsg
+            }
+            statusText.setTextColor(
+                if (trimmed.isNotEmpty() && fieldChanged) Color.parseColor("#F59E0B") else Color.parseColor("#EF4444")
+            )
         }
 
-        if (fallbackText.isNotBlank()) {
+        if (trimmed.isNotEmpty()) {
             if (::previewText.isInitialized) {
-                previewText.text = if (sensitive) SENSITIVE_PREVIEW_MASK else fallbackText
+                previewText.text = if (sensitive) SENSITIVE_PREVIEW_MASK else trimmed
             }
-            currentInputConnection?.finishComposingText()
-            currentInputConnection?.commitText(" ", 1)
+            if (!fieldChanged) {
+                ic?.commitText("$trimmed ", 1)
+                hasActiveComposingText = false
+            }
             val durationSecs = ((System.currentTimeMillis() - speechStartTime) / 1000).coerceAtLeast(1)
-            saveTranscriptionToRoom(fallbackText, durationSecs, sensitive)
+            saveTranscriptionToRoom(trimmed, durationSecs, sensitive)
+        } else {
+            if (!fieldChanged) {
+                clearComposingIfActive(ic)
+            }
         }
+        clearSessionState()
     }
 
     override fun onEndOfSpeech() {

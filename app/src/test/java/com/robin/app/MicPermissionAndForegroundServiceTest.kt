@@ -11,6 +11,7 @@ import com.robin.app.speech.floating.FloatingVoiceService
 import com.robin.app.speech.ime.VoiceInputMethodService
 import com.robin.app.speech.tile.QuickTileVoiceService
 import com.robin.app.ui.navigation.Screen
+import kotlinx.coroutines.cancel
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -50,6 +51,7 @@ class MicPermissionAndForegroundServiceTest {
         FloatingVoiceService.foregroundStartNotificationOverride = null
         ShadowSettings.setCanDrawOverlays(false)
         ShadowToast.reset()
+        shadowOf(app).denyPermissions(Manifest.permission.RECORD_AUDIO)
     }
 
     @Test
@@ -97,9 +99,13 @@ class MicPermissionAndForegroundServiceTest {
     fun floatingServiceOnCreateHandlesMissingMicAndStartForegroundExceptionsSafely() {
         // 1. Missing RECORD_AUDIO in onCreate
         val noPermController = Robolectric.buildService(FloatingVoiceService::class.java).create()
-        assertFalse(FloatingVoiceService.isServiceRunning)
-        assertNotNull(ShadowToast.getTextOfLatestToast())
-        noPermController.destroy()
+        try {
+            assertFalse(FloatingVoiceService.isServiceRunning)
+            assertNotNull(ShadowToast.getTextOfLatestToast())
+        } finally {
+            noPermController.get().serviceScope.cancel()
+            noPermController.destroy()
+        }
 
         // 2. SecurityException from startForeground in onCreate
         shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
@@ -108,9 +114,13 @@ class MicPermissionAndForegroundServiceTest {
             throw SecurityException("Cannot start mic FGS")
         }
         val secController = Robolectric.buildService(FloatingVoiceService::class.java).create()
-        assertFalse(FloatingVoiceService.isServiceRunning)
-        assertNotNull(ShadowToast.getTextOfLatestToast())
-        secController.destroy()
+        try {
+            assertFalse(FloatingVoiceService.isServiceRunning)
+            assertNotNull(ShadowToast.getTextOfLatestToast())
+        } finally {
+            secController.get().serviceScope.cancel()
+            secController.destroy()
+        }
 
         // 3. ForegroundServiceStartNotAllowedException from startForeground in onCreate
         ShadowToast.reset()
@@ -118,9 +128,13 @@ class MicPermissionAndForegroundServiceTest {
             throw ForegroundServiceStartNotAllowedException("FGS start not allowed")
         }
         val fgsController = Robolectric.buildService(FloatingVoiceService::class.java).create()
-        assertFalse(FloatingVoiceService.isServiceRunning)
-        assertNotNull(ShadowToast.getTextOfLatestToast())
-        fgsController.destroy()
+        try {
+            assertFalse(FloatingVoiceService.isServiceRunning)
+            assertNotNull(ShadowToast.getTextOfLatestToast())
+        } finally {
+            fgsController.get().serviceScope.cancel()
+            fgsController.destroy()
+        }
     }
 
     @Test
@@ -204,6 +218,7 @@ class MicPermissionAndForegroundServiceTest {
             ime.onStartInput(EditorInfo(), restarting = false)
             assertFalse(ime.isPermissionButtonVisibleForTest())
         } finally {
+            ime.serviceScope.cancel()
             controller.destroy()
         }
     }

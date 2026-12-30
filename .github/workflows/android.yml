@@ -59,7 +59,63 @@ jobs:
         run: chmod +x gradlew
 
       - name: Run Lint, Unit Tests & Assemble Debug APK
-        run: ./gradlew lint testDebugUnitTest assembleDebug
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew lint testDebugUnitTest assembleDebug 2>&1 | tee gradle-build.log
+
+      - name: Report Gradle & Test Failures
+        if: failure()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob
+          import os
+          import re
+          import xml.etree.ElementTree as ET
+
+          def esc(text: str, limit: int = 300) -> str:
+              cleaned = (text or "")[:limit]
+              return cleaned.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+          log_path = "gradle-build.log"
+          if os.path.exists(log_path):
+              pat = re.compile(r"(FAILURE:|What went wrong|> Task .+ FAILED)")
+              seen = 0
+              with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                  for raw in f:
+                      line = raw.strip()
+                      if pat.search(line):
+                          print(f"::error::{esc(line)}")
+                          seen += 1
+                          if seen >= 20:
+                              break
+
+          count = 0
+          for xml_path in sorted(glob.glob("app/build/test-results/testDebugUnitTest/*.xml")):
+              try:
+                  root = ET.parse(xml_path).getroot()
+              except Exception:
+                  continue
+              for tc in root.findall("testcase"):
+                  for tag in ("failure", "error"):
+                      node = tc.find(tag)
+                      if node is not None:
+                          cls = tc.attrib.get("classname", "")
+                          name = tc.attrib.get("name", "")
+                          raw_msg = (node.attrib.get("message") or "").strip()
+                          if not raw_msg:
+                              lines = (node.text or "").strip().splitlines()
+                              raw_msg = lines[0] if lines else tag
+                          print(f"::error::{esc(f'TEST FAILED {cls}.{name}: {raw_msg}')}")
+                          count += 1
+                          if count >= 10:
+                              break
+                  if count >= 10:
+                      break
+              if count >= 10:
+                  break
+          PY
 
       - name: Upload Test Reports
         if: always()

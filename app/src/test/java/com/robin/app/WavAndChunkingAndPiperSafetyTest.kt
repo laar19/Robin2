@@ -257,11 +257,15 @@ class WavAndChunkingAndPiperSafetyTest {
         }
 
         val vosk = VoskEngine(context = context, sessionFactory = { fakeSession })
-        val result = vosk.transcribe(wavFile, "es")
-        assertTrue(result.isSuccess)
-        assertEquals("audio limpio", result.getOrNull())
-        assertArrayEquals(pcmBytes, receivedBytes.toByteArray())
-        assertTrue(fakeSession.isClosed)
+        try {
+            val result = vosk.transcribe(wavFile, "es")
+            assertTrue(result.isSuccess)
+            assertEquals("audio limpio", result.getOrNull())
+            assertArrayEquals(pcmBytes, receivedBytes.toByteArray())
+            assertTrue(fakeSession.isClosed)
+        } finally {
+            vosk.release()
+        }
     }
 
     @Test
@@ -304,43 +308,47 @@ class WavAndChunkingAndPiperSafetyTest {
         var playerCalled = false
         engine.audioPlayerOverride = { _, _ -> playerCalled = true }
 
-        // Case 1: 0 samples
-        engine.synthesizerOverride = { _, _, _ ->
-            PiperEngine.SynthesisResult(
-                samples = FloatArray(0),
-                sampleRate = 22_050,
-                saveTo = { f -> f.writeBytes(ByteArray(44)); true }
+        try {
+            // Case 1: 0 samples
+            engine.synthesizerOverride = { _, _, _ ->
+                PiperEngine.SynthesisResult(
+                    samples = FloatArray(0),
+                    sampleRate = 22_050,
+                    saveTo = { f -> f.writeBytes(ByteArray(44)); true }
+                )
+            }
+            val speakZero = engine.speak("Hola mundo", "es", 1.0f)
+            val genZero = engine.generateWav("Hola mundo", "es", 1.0f)
+            assertTrue("speak() must fail on 0 samples", speakZero.isFailure)
+            assertTrue("generateWav() must fail on 0 samples", genZero.isFailure)
+            assertFalse("Player must never be called on 0 samples", playerCalled)
+            assertNull(engine.lastGeneratedAudioFile.value)
+            assertTrue(
+                "No .wav or .part file may remain in piper_cache",
+                cacheDir.listFiles().orEmpty().isEmpty()
             )
-        }
-        val speakZero = engine.speak("Hola mundo", "es", 1.0f)
-        val genZero = engine.generateWav("Hola mundo", "es", 1.0f)
-        assertTrue("speak() must fail on 0 samples", speakZero.isFailure)
-        assertTrue("generateWav() must fail on 0 samples", genZero.isFailure)
-        assertFalse("Player must never be called on 0 samples", playerCalled)
-        assertNull(engine.lastGeneratedAudioFile.value)
-        assertTrue(
-            "No .wav or .part file may remain in piper_cache",
-            cacheDir.listFiles().orEmpty().isEmpty()
-        )
 
-        // Case 2: sampleRate <= 0
-        engine.synthesizerOverride = { _, _, _ ->
-            PiperEngine.SynthesisResult(
-                samples = FloatArray(100) { 0.1f },
-                sampleRate = 0,
-                saveTo = { f -> f.writeBytes(ByteArray(44)); true }
+            // Case 2: sampleRate <= 0
+            engine.synthesizerOverride = { _, _, _ ->
+                PiperEngine.SynthesisResult(
+                    samples = FloatArray(100) { 0.1f },
+                    sampleRate = 0,
+                    saveTo = { f -> f.writeBytes(ByteArray(44)); true }
+                )
+            }
+            val speakBadRate = engine.speak("Hola mundo dos", "es", 1.0f)
+            val genBadRate = engine.generateWav("Hola mundo dos", "es", 1.0f)
+            assertTrue("speak() must fail on sampleRate <= 0", speakBadRate.isFailure)
+            assertTrue("generateWav() must fail on sampleRate <= 0", genBadRate.isFailure)
+            assertFalse("Player must never be called on sampleRate <= 0", playerCalled)
+            assertNull(engine.lastGeneratedAudioFile.value)
+            assertTrue(
+                "No .wav or .part file may remain in piper_cache",
+                cacheDir.listFiles().orEmpty().isEmpty()
             )
+        } finally {
+            engine.release()
         }
-        val speakBadRate = engine.speak("Hola mundo dos", "es", 1.0f)
-        val genBadRate = engine.generateWav("Hola mundo dos", "es", 1.0f)
-        assertTrue("speak() must fail on sampleRate <= 0", speakBadRate.isFailure)
-        assertTrue("generateWav() must fail on sampleRate <= 0", genBadRate.isFailure)
-        assertFalse("Player must never be called on sampleRate <= 0", playerCalled)
-        assertNull(engine.lastGeneratedAudioFile.value)
-        assertTrue(
-            "No .wav or .part file may remain in piper_cache",
-            cacheDir.listFiles().orEmpty().isEmpty()
-        )
     }
 
     @Test

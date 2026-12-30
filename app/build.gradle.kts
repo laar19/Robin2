@@ -180,9 +180,8 @@ dependencies {
     return digest.digest().joinToString("") { "%02x".format(it) }
   }
 
-  val localSherpaAar = file("libs/$sherpaFileName")
-  val buildSherpaAar = layout.buildDirectory.file("sherpa-libs/$sherpaFileName").get().asFile
-  val sherpaAarFile = if (localSherpaAar.exists()) localSherpaAar else buildSherpaAar
+  // Download into app/libs (ignored via app/libs/*.aar in .gitignore) so `clean` never deletes it mid-build.
+  val sherpaAarFile = file("libs/$sherpaFileName")
   if (!sherpaAarFile.exists()) {
     sherpaAarFile.parentFile.mkdirs()
     val tmpFile = File(sherpaAarFile.parentFile, "$sherpaFileName.tmp")
@@ -209,9 +208,7 @@ dependencies {
   } else {
     val actualSha256 = sha256Hex(sherpaAarFile)
     if (!actualSha256.equals(expectedSherpaSha256, ignoreCase = true)) {
-      if (sherpaAarFile == buildSherpaAar) {
-        sherpaAarFile.delete()
-      }
+      sherpaAarFile.delete()
       throw org.gradle.api.GradleException(
         "SHA-256 inválido para ${sherpaAarFile.path}. Esperado: $expectedSherpaSha256, obtenido: $actualSha256."
       )

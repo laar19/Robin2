@@ -81,6 +81,9 @@ class ModelDownloadWorker(
         @Volatile
         internal var storageCheckOverride: ((File, Long) -> Boolean)? = null
 
+        @Volatile
+        internal var lastRetryReason: String? = null
+
         private class NetworkIoFailure(cause: java.io.IOException) :
             java.io.IOException(cause.message ?: cause::class.java.simpleName, cause)
 
@@ -709,6 +712,7 @@ class ModelDownloadWorker(
         isEn: Boolean
     ): Result {
         val currentBytes = if (partFile.exists()) partFile.length() else 0L
+        lastRetryReason = "$reason (partBytes=$currentBytes)"
         return if (recordRetryAndShouldRetry(destDir, modelId, currentBytes)) {
             Log.w(TAG, "Error temporal descargando $modelId ($reason). Reintentando con .part ($currentBytes bytes).")
             Result.retry()

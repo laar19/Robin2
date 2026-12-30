@@ -126,6 +126,7 @@ class SttViewModel @JvmOverloads constructor(
         val language: String,
         val startMs: Long,
         var isRecording: Boolean = true,
+        var hasStartedListening: Boolean = false,
         var isFinished: Boolean = false,
         var stoppedDurationSecs: Long? = null,
         var resultSaved: Boolean = false,
@@ -359,7 +360,7 @@ class SttViewModel @JvmOverloads constructor(
                     handleStreamingError(session, errorMsg)
                 },
                 onStatusChanged = { newStatus ->
-                    handleStreamingStatus(session.id, newStatus)
+                    handleStreamingStatus(session, newStatus)
                 }
             )
         }
@@ -409,6 +410,7 @@ class SttViewModel @JvmOverloads constructor(
             val s = activeSession
             if (s == null || !s.isRecording) return
             s.isRecording = false
+            s.hasStartedListening = true
             val computed = if (s.startMs > 0L) {
                 ((clock() - s.startMs) / 1000L).coerceAtLeast(1L)
             } else {
@@ -602,16 +604,74 @@ class SttViewModel @JvmOverloads constructor(
         finishSession(session)
     }
 
-    private fun handleStreamingStatus(sessionId: Long, newStatus: SttStatus) {
-        if (!isActiveSession(sessionId)) return
-        _sttStatus.value = newStatus
-        when (newStatus) {
-            SttStatus.READY_TO_SPEAK, SttStatus.LISTENING -> _isListening.value = true
-            SttStatus.IDLE, SttStatus.NO_SPEECH, SttStatus.CANCELLED, SttStatus.ERROR -> {
-                _isListening.value = false
-                _statusDetail.value = null
+    private fun closeStreamingSession(session: RecordingSession) {
+        val (needsRecorderClose, streamingFile) = synchronized(sessionLock) {
+            if (session.isFinished) return
+            val closeRecorder = session.isRecording && session.engine.requiresAudioRecorder()
+            session.isRecording = false
+            val file = session.streamingWavFile
+            session.streamingWavFile = null
+            closeRecorder to file
+        }
+
+        val finalWav = if (needsRecorderClose) {
+            val stopped = try {
+                audioRecorder.stop()
+            } catch (_: Exception) {
+                null
             }
-            SttStatus.PROCESSING, SttStatus.TRANSCRIBING, SttStatus.DOWNLOADING, SttStatus.WAITING_FOR_WIFI, SttStatus.DECODING -> {
+            audioRecorder.pcmCallback = null
+            stopped ?: streamingFile
+        } else {
+            streamingFile
+        }
+
+        if (finalWav != null) {
+            RecordingsCleanup.deleteTranscribedWavIfManaged(
+                getApplication<Application>().cacheDir,
+                finalWav,
+                _pendingRetry.value?.file
+            )
+        }
+
+        _isListening.value = false
+        _statusDetail.value = null
+        finishSession(session)
+    }
+
+    private fun handleStreamingStatus(session: RecordingSession, newStatus: SttStatus) {
+        if (!isActiveSession(session.id)) return
+        when (newStatus) {
+            SttStatus.READY_TO_SPEAK, SttStatus.LISTENING -> {
+                synchronized(sessionLock) {
+                    if (session.isFinished) return
+                    session.hasStartedListening = true
+                }
+                _sttStatus.value = newStatus
+                _isListening.value = true
+            }
+            SttStatus.PROCESSING, SttStatus.TRANSCRIBING -> {
+                synchronized(sessionLock) {
+                    if (session.isFinished) return
+                    session.hasStartedListening = true
+                }
+                _sttStatus.value = newStatus
+                _isListening.value = false
+            }
+            SttStatus.IDLE -> {
+                val shouldClose = synchronized(sessionLock) {
+                    !session.isFinished && session.hasStartedListening
+                }
+                if (!shouldClose) return
+                _sttStatus.value = SttStatus.IDLE
+                closeStreamingSession(session)
+            }
+            SttStatus.NO_SPEECH, SttStatus.CANCELLED, SttStatus.ERROR -> {
+                _sttStatus.value = newStatus
+                closeStreamingSession(session)
+            }
+            SttStatus.DOWNLOADING, SttStatus.WAITING_FOR_WIFI, SttStatus.DECODING -> {
+                _sttStatus.value = newStatus
                 _isListening.value = false
             }
         }

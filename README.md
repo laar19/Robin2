@@ -45,7 +45,7 @@ Robin es una aplicación Android en Kotlin + Jetpack Compose orientada a **dicta
 ## Cómo compilar
 
 ### Requisitos previos
-- **JDK 17**
+- **JDK 21** (requerido por Robolectric 4.16.1 para tests con SDK 36)
 - **Android SDK** (`compileSdk 36`, `minSdk 24`, `targetSdk 36`)
 - Dependencia nativa **sherpa-onnx AAR** (`sherpa-onnx-2.0.1.aar`): tanto Gradle (`app/build.gradle.kts`) como GitHub Actions (`.github/workflows/android.yml`) la descargan automáticamente si falta y verifican su **SHA-256** (`a8d09d1d32f3eb8520482c6d3d43fae674681c5b050385967c70a3c2c9bf0ee7`), fallando el build si no coincide. También puedes colocarla manualmente en `app/libs/sherpa-onnx-2.0.1.aar`:
   ```bash
@@ -129,4 +129,4 @@ Los tests unitarios y Robolectric verifican lógica, migraciones, clientes HTTP 
 - Peticiones en vivo con claves reales a **Whisper API** (OpenAI / servidor propio) y **Gemini Cloud** (audio WAV real).
 - Comportamiento de `SpeechRecognizer` del sistema cuando no hay conexión (depende del fabricante y paquetes de voz instalados).
 - Instalación y actualización de un APK **release** firmado con el keystore de producción (incluyendo APKs por ABI y universal).
-- Validación final del workflow de **GitHub Actions** en remoto con **JDK 17** tras subir los cambios (el entorno local solo dispone de JDK 21 y no contiene `.git`).
+- Validación final del workflow de **GitHub Actions** en remoto con **JDK 21** tras subir los cambios (el entorno local no contiene `.git`).

@@ -35,7 +35,9 @@ import java.io.File
 @Config(sdk = [36])
 class EngineSwitchRecordingTest {
 
-    private class TrackingAudioCapture : AudioCaptureController {
+    private class TrackingAudioCapture(
+        private val wavDir: File? = null
+    ) : AudioCaptureController {
         private val _rmsLevel = MutableStateFlow(0f)
         override val rmsLevel: StateFlow<Float> = _rmsLevel.asStateFlow()
         override var pcmCallback: ((ShortArray, Int) -> Unit)? = null
@@ -44,12 +46,18 @@ class EngineSwitchRecordingTest {
         var stopCount = 0
         var cancelCount = 0
         var isOpen = false
-        private var lastFile: File? = null
+        var lastFile: File? = null
+            private set
 
         override fun start(): Result<File> {
             startCount++
             isOpen = true
-            val f = File.createTempFile("switch_test_", ".wav").apply {
+            val f = if (wavDir != null) {
+                wavDir.mkdirs()
+                File.createTempFile("switch_test_", ".wav", wavDir)
+            } else {
+                File.createTempFile("switch_test_", ".wav")
+            }.apply {
                 writeBytes(ByteArray(128))
             }
             lastFile = f
@@ -83,6 +91,7 @@ class EngineSwitchRecordingTest {
         var releaseCount = 0
         var lastLang: String? = null
         var pendingOnFinal: ((String) -> Unit)? = null
+        var pendingOnStatus: ((SttStatus) -> Unit)? = null
 
         override fun isAvailable(context: Context, lang: String): Boolean = true
         override fun supportsStreaming(): Boolean = streaming
@@ -100,6 +109,7 @@ class EngineSwitchRecordingTest {
             startStreamingCount++
             lastLang = lang
             pendingOnFinal = onFinalResult
+            pendingOnStatus = onStatusChanged
         }
 
         override fun stopStreaming() {
@@ -299,5 +309,152 @@ class EngineSwitchRecordingTest {
         assertEquals(1, audio.cancelCount)
         assertNull(audio.pcmCallback)
         assertTrue(vosk.releaseCount >= 1)
+    }
+
+    @Test
+    fun voskNoSpeechDeletesWavClosesRecorderAndReleasesModelOnSwitch() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val recordingsDir = File(app.cacheDir, "recordings")
+        val audio = TrackingAudioCapture(wavDir = recordingsDir)
+        val dao = InMemoryDao()
+        val vosk = RecordingSttEngine("vosk", "Vosk (Offline)", streaming = true, needsRecorder = true)
+        val androidEngine = RecordingSttEngine("android_stt", "Android STT", streaming = true, needsRecorder = false)
+
+        val vm = SttViewModel(
+            application = app,
+            audioCaptureOverride = audio,
+            androidSttEngineOverride = androidEngine,
+            voskEngineOverride = vosk,
+            repositoryOverride = TranscriptionRepository(dao),
+            ioDispatcher = Dispatchers.Main.immediate,
+            observeCatalogUpdates = false,
+            settingsRepoOverride = InMemorySettingsRepository(app)
+        )
+        try {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            vm.setChosenEngine("vosk")
+            vm.startRecording()
+            val wav = audio.lastFile!!
+            assertTrue("WAV should exist while recording", wav.exists())
+
+            // Pre-listening IDLE must NOT close the active session or delete the WAV
+            vosk.pendingOnStatus?.invoke(SttStatus.IDLE)
+            assertTrue("Pre-listening IDLE must keep recorder open", audio.isOpen)
+            assertTrue("Pre-listening IDLE must keep WAV", wav.exists())
+
+            // Now recognizer actually starts listening, then ends without speech via IDLE
+            vosk.pendingOnStatus?.invoke(SttStatus.LISTENING)
+            vosk.pendingOnStatus?.invoke(SttStatus.IDLE)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            assertFalse("Recorder must be closed on IDLE after listening", audio.isOpen)
+            assertNull("pcmCallback must be cleared", audio.pcmCallback)
+            assertFalse("Temporary WAV must be deleted immediately when no speech is detected", wav.exists())
+            assertFalse(vm.isListening.value)
+            assertEquals(SttStatus.IDLE, vm.sttStatus.value)
+            assertTrue("No speech must save nothing", dao.items.value.isEmpty())
+
+            // Switching engine after the no-speech session must release Vosk
+            vm.setChosenEngine("android_stt")
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("Vosk must be released after switching engine", 1, vosk.releaseCount)
+        } finally {
+            vm.onCleared()
+        }
+    }
+
+    @Test
+    fun voskNoSpeechAfterEngineSwitchTriggersDeferredReleaseAndNormalResultStillSavesOnce() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val recordingsDir = File(app.cacheDir, "recordings")
+        val audio = TrackingAudioCapture(wavDir = recordingsDir)
+        val dao = InMemoryDao()
+        val vosk = RecordingSttEngine("vosk", "Vosk (Offline)", streaming = true, needsRecorder = true)
+        val androidEngine = RecordingSttEngine("android_stt", "Android STT", streaming = true, needsRecorder = false)
+
+        val vm = SttViewModel(
+            application = app,
+            audioCaptureOverride = audio,
+            androidSttEngineOverride = androidEngine,
+            voskEngineOverride = vosk,
+            repositoryOverride = TranscriptionRepository(dao),
+            ioDispatcher = Dispatchers.Main.immediate,
+            observeCatalogUpdates = false,
+            settingsRepoOverride = InMemorySettingsRepository(app)
+        )
+        try {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            // Part 1: Switch engine during recording, then Vosk ends with no speech (IDLE)
+            vm.setChosenEngine("vosk")
+            vm.startRecording()
+            val wav1 = audio.lastFile!!
+            vosk.pendingOnStatus?.invoke(SttStatus.LISTENING)
+            vm.setChosenEngine("android_stt")
+            assertEquals("Vosk release must be deferred until session finishes", 0, vosk.releaseCount)
+            assertFalse(audio.isOpen)
+
+            vosk.pendingOnStatus?.invoke(SttStatus.IDLE)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertFalse("WAV must be deleted after deferred no-speech IDLE", wav1.exists())
+            assertEquals("Deferred Vosk release must execute on IDLE", 1, vosk.releaseCount)
+            assertTrue(dao.items.value.isEmpty())
+
+            // Part 2: Normal Vosk session with speech still deletes WAV and saves ONCE
+            vm.setChosenEngine("vosk")
+            vm.startRecording()
+            val wav2 = audio.lastFile!!
+            vosk.pendingOnStatus?.invoke(SttStatus.LISTENING)
+            vm.stopRecording()
+            vosk.pendingOnFinal?.invoke("hola mundo vosk")
+            // Stray IDLE after final result must be a safe no-op
+            vosk.pendingOnStatus?.invoke(SttStatus.IDLE)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            assertFalse("WAV from normal session must be deleted", wav2.exists())
+            assertEquals(1, dao.items.value.size)
+            assertEquals("hola mundo vosk", dao.items.value.single().text)
+        } finally {
+            vm.onCleared()
+        }
+    }
+
+    @Test
+    fun voskNoSpeechCancelledAndErrorStatusesCloseSessionAndDeleteWav() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val recordingsDir = File(app.cacheDir, "recordings")
+        val statuses = listOf(SttStatus.NO_SPEECH, SttStatus.CANCELLED, SttStatus.ERROR)
+
+        for (terminalStatus in statuses) {
+            val audio = TrackingAudioCapture(wavDir = recordingsDir)
+            val dao = InMemoryDao()
+            val vosk = RecordingSttEngine("vosk", "Vosk (Offline)", streaming = true, needsRecorder = true)
+            val vm = SttViewModel(
+                application = app,
+                audioCaptureOverride = audio,
+                voskEngineOverride = vosk,
+                repositoryOverride = TranscriptionRepository(dao),
+                ioDispatcher = Dispatchers.Main.immediate,
+                observeCatalogUpdates = false,
+                settingsRepoOverride = InMemorySettingsRepository(app)
+            )
+            try {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                vm.setChosenEngine("vosk")
+                vm.startRecording()
+                val wav = audio.lastFile!!
+                vosk.pendingOnStatus?.invoke(SttStatus.LISTENING)
+                vosk.pendingOnStatus?.invoke(terminalStatus)
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+                assertFalse("Recorder must be closed on $terminalStatus", audio.isOpen)
+                assertFalse("WAV must be deleted on $terminalStatus", wav.exists())
+                assertFalse(vm.isListening.value)
+                assertEquals(terminalStatus, vm.sttStatus.value)
+                assertTrue(dao.items.value.isEmpty())
+            } finally {
+                vm.onCleared()
+            }
+        }
     }
 }

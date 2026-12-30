@@ -20,11 +20,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
 
       - name: Cache sherpa-onnx AAR
         id: cache-sherpa
@@ -101,12 +101,12 @@ jobs:
         if: steps.check_secrets.outputs.has_keystore == 'true'
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         if: steps.check_secrets.outputs.has_keystore == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
 
       - name: Restore sherpa-onnx AAR
         if: steps.check_secrets.outputs.has_keystore == 'true'

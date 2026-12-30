@@ -1,6 +1,9 @@
 package com.robin.app
 
 import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import com.robin.app.data.AppDatabase
 import com.robin.app.data.SecureStorage
 import com.robin.app.data.SettingsRepository
@@ -12,6 +15,7 @@ import com.robin.app.speech.engines.VoskEngine
 import com.robin.app.speech.engines.WhisperApiEngine
 import com.robin.app.speech.engines.WhisperLocalEngine
 import com.robin.app.tts.PiperEngine
+import kotlinx.coroutines.flow.first
 
 /**
  * AppContainer:
@@ -59,18 +63,28 @@ class AppContainer(val application: Application) {
             apiKeyProvider = { secureStorage.getDecrypted("whisper_api_key", "") },
             endpointProvider = { "https://api.openai.com/v1/audio/transcriptions" }, // overridable dynamically
             modelNameProvider = { "whisper-1" },
-            isNetworkAvailableProvider = { true }
+            isNetworkAvailableProvider = { isNetworkAvailable() }
         )
     }
 
     val geminiSttEngine: GeminiSttEngine by lazy {
         GeminiSttEngine(
             apiKeyProvider = { secureStorage.getDecrypted("gemini_api_key", "") },
-            isNetworkAvailableProvider = { true }
+            isNetworkAvailableProvider = { isNetworkAvailable() },
+            modelNameProvider = { settingsRepository.userSettingsFlow.first().geminiModelName }
         )
     }
 
     val piperEngine: PiperEngine by lazy {
         PiperEngine(application)
+    }
+
+    fun isNetworkAvailable(): Boolean {
+        val cm = application.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
     }
 }

@@ -96,6 +96,12 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setGeminiModelName(name: String) {
+        viewModelScope.launch {
+            settingsRepo.setGeminiModelName(name.trim())
+        }
+    }
+
     fun setSaveImeFloatingHistory(enabled: Boolean) {
         viewModelScope.launch {
             settingsRepo.setSaveImeFloatingHistory(enabled)

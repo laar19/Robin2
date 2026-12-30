@@ -158,7 +158,8 @@ fun SttScreen(
                             }
                             Spacer(modifier = Modifier.width(8.dp))
                             Button(
-                                onClick = { viewModel.retryPendingWhisperApi() },
+                                onClick = { viewModel.retryPendingAudio() },
+                                modifier = Modifier.testTag("retry_audio_button"),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = MaterialTheme.colorScheme.error,
                                     contentColor = MaterialTheme.colorScheme.onError
@@ -311,6 +312,17 @@ fun SttScreen(
                             )
                         ) {
                             Text("Whisper API", style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold))
+                        }
+
+                        Button(
+                            onClick = { viewModel.setChosenEngine("gemini_cloud") },
+                            modifier = Modifier.testTag("select_gemini_cloud_button"),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (currentEngine == "gemini_cloud") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = if (currentEngine == "gemini_cloud") MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        ) {
+                            Text("Gemini Cloud", style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold))
                         }
                     }
                 }

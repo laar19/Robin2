@@ -103,7 +103,7 @@ class MainActivity : ComponentActivity() {
                 "clear_all" to Pair("Clear All History", "Limpiar Todo el Historial"),
                 "stats_trans" to Pair("Transcriptions", "Transcr."),
                 "stats_secs" to Pair("Total Seconds", "Horas/Secs"),
-                "stats_cost" to Pair("Cloud Cost Estim.", "Costo Cloud"),
+                "stats_cost" to Pair("Cloud Cost (est.)", "Costo (estimado)"),
                 "settings_title" to Pair("Robin AI Preferences", "Configuraciones Robin AI"),
                 "theme_label" to Pair("Dark Aesthetic Theme", "Tema Estético Oscuro"),
                 "lang_label" to Pair("Interface Language", "Language / Idioma"),

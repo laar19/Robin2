@@ -208,11 +208,30 @@ fun SettingsScreen(
                         label = { Text("Gemini Cloud API Key") },
                         visualTransformation = if (showGeminiKey) VisualTransformation.None else PasswordVisualTransformation(),
                         trailingIcon = {
-                            IconButton(onClick = { showGeminiKey = !showGeminiKey }) {
+                            IconButton(
+                                onClick = { showGeminiKey = !showGeminiKey },
+                                modifier = Modifier.testTag("toggle_gemini_key_visibility")
+                            ) {
                                 Icon(imageVector = if (showGeminiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null)
                             }
                         },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("gemini_api_key_input"),
+                        shape = RoundedCornerShape(10.dp)
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedTextField(
+                        value = settings.geminiModelName,
+                        onValueChange = { viewModel.setGeminiModelName(it) },
+                        label = { Text(if (uiLanguage == "en") "Gemini Model" else "Modelo Gemini") },
+                        placeholder = { Text("gemini-2.5-flash") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("gemini_model_input"),
                         shape = RoundedCornerShape(10.dp)
                     )
                 }

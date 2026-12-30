@@ -28,6 +28,7 @@ data class RobinUserSettings(
     val whisperApiEndpoint: String = "https://api.openai.com/v1/audio/transcriptions",
     val sttModelName: String = "whisper-1",
     val ttsModelName: String = "tts-1",
+    val geminiModelName: String = "gemini-2.5-flash",
     val saveImeFloatingHistory: Boolean = true,
     val downloadWifiOnly: Boolean = false,
     val maxHistoryItemsLimit: Int = 500,
@@ -44,6 +45,7 @@ class SettingsRepository(private val context: Context) {
         val KEY_WHISPER_ENDPOINT = stringPreferencesKey("whisper_api_endpoint")
         val KEY_STT_MODEL_NAME = stringPreferencesKey("stt_model_name")
         val KEY_TTS_MODEL_NAME = stringPreferencesKey("tts_model_name")
+        val KEY_GEMINI_MODEL_NAME = stringPreferencesKey("gemini_model_name")
         val KEY_SAVE_IME_FLOATING_HISTORY = booleanPreferencesKey("save_ime_floating_history")
         val KEY_DOWNLOAD_WIFI_ONLY = booleanPreferencesKey("download_wifi_only")
         val KEY_MAX_HISTORY_ITEMS = intPreferencesKey("max_history_items")
@@ -67,6 +69,7 @@ class SettingsRepository(private val context: Context) {
                 whisperApiEndpoint = prefs[KEY_WHISPER_ENDPOINT] ?: "https://api.openai.com/v1/audio/transcriptions",
                 sttModelName = prefs[KEY_STT_MODEL_NAME] ?: "whisper-1",
                 ttsModelName = prefs[KEY_TTS_MODEL_NAME] ?: "tts-1",
+                geminiModelName = prefs[KEY_GEMINI_MODEL_NAME] ?: "gemini-2.5-flash",
                 saveImeFloatingHistory = prefs[KEY_SAVE_IME_FLOATING_HISTORY] ?: true,
                 downloadWifiOnly = prefs[KEY_DOWNLOAD_WIFI_ONLY] ?: false,
                 maxHistoryItemsLimit = prefs[KEY_MAX_HISTORY_ITEMS] ?: 500,
@@ -94,6 +97,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setTtsModelName(name: String) {
         context.settingsDataStore.edit { it[KEY_TTS_MODEL_NAME] = name }
+    }
+
+    suspend fun setGeminiModelName(name: String) {
+        context.settingsDataStore.edit { it[KEY_GEMINI_MODEL_NAME] = name }
     }
 
     suspend fun setSaveImeFloatingHistory(enabled: Boolean) {

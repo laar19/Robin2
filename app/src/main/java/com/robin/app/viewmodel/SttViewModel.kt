@@ -8,6 +8,8 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.robin.app.RobinApplication
+import com.robin.app.api.GeminiApiException
+import com.robin.app.api.WhisperApiException
 import com.robin.app.audio.AudioDecoder
 import com.robin.app.audio.AudioRecorder
 import com.robin.app.audio.UnsupportedAudioFormatException
@@ -36,7 +38,8 @@ import java.io.InputStream
 data class PendingAudioRetry(
     val file: File,
     val durationSecs: Long,
-    val language: String
+    val language: String,
+    val engineId: String = "whisper_api"
 )
 
 class SttViewModel(application: Application) : AndroidViewModel(application) {
@@ -195,12 +198,29 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
             val msg = when (engine.id) {
                 "whisper_cpp" -> if (uiLanguage.value == "en") "Whisper Tiny is not installed." else "Whisper Tiny no está instalado."
                 "vosk" -> if (uiLanguage.value == "en") "Vosk model for '$lang' is not installed." else "El modelo de Vosk para '$lang' no está instalado."
+                "gemini_cloud" -> {
+                    val key = secureStorage.getDecrypted("gemini_api_key", "").trim()
+                    if (key.isBlank() || key == "MY_GEMINI_API_KEY") {
+                        GeminiApiException.InvalidKey(null).localizedMessage(uiLanguage.value)
+                    } else {
+                        GeminiApiException.NoNetwork().localizedMessage(uiLanguage.value)
+                    }
+                }
+                "whisper_api" -> {
+                    val key = secureStorage.getDecrypted("whisper_api_key", "").trim()
+                    if (key.isBlank()) {
+                        if (uiLanguage.value == "en") WhisperApiException.InvalidKey(401).messageEn else WhisperApiException.InvalidKey(401).messageEs
+                    } else {
+                        if (uiLanguage.value == "en") WhisperApiException.NoNetwork().messageEn else WhisperApiException.NoNetwork().messageEs
+                    }
+                }
                 else -> if (uiLanguage.value == "en") "Engine unavailable." else "Motor no disponible."
             }
             speechManager.setError(msg)
             return
         }
 
+        speechManager.setError(null)
         recordStartTime = System.currentTimeMillis()
         _statusLabel.value = if (uiLanguage.value == "en") "Listening..." else "Escuchando..."
 
@@ -235,45 +255,92 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
             _statusLabel.value = "Inactivo"
         } else {
             if (recordedFile == null || !recordedFile.exists()) {
-                speechManager.setError("No se pudo obtener archivo de grabación")
+                speechManager.setError(
+                    if (uiLanguage.value == "en") "Could not obtain recorded audio file." else "No se pudo obtener archivo de grabación."
+                )
                 return
             }
             _statusLabel.value = if (uiLanguage.value == "en") "Transcribing..." else "Transcribiendo..."
             viewModelScope.launch(Dispatchers.IO) {
                 val result = engine.transcribe(recordedFile, lang)
                 result.onSuccess { text ->
-                    saveTranscription(text, engine.displayName, durationSecs, source = "app")
-                    speechManager.setLiveTranscript(text)
-                    _statusLabel.value = "Inactivo"
+                    val cleaned = text.trim()
+                    if (cleaned.isNotEmpty()) {
+                        saveTranscription(cleaned, engine.displayName, durationSecs, source = "app")
+                        speechManager.setLiveTranscript(cleaned)
+                        speechManager.setError(null)
+                        _pendingRetry.value = null
+                        _statusLabel.value = "Inactivo"
+                    } else {
+                        // Do not save empty transcription to history
+                        speechManager.setError(GeminiApiException.EmptyResponse().localizedMessage(uiLanguage.value))
+                        _statusLabel.value = if (uiLanguage.value == "en") "No speech detected" else "Sin voz detectada"
+                    }
                 }.onFailure { ex ->
-                    speechManager.setError(ex.localizedMessage ?: "Error STT")
+                    speechManager.setError(formatEngineError(ex))
                     _statusLabel.value = "Error STT"
-                    if (engine.id == "whisper_api") {
-                        _pendingRetry.value = PendingAudioRetry(recordedFile, durationSecs, lang)
+                    if (engine.id == "whisper_api" || engine.id == "gemini_cloud") {
+                        _pendingRetry.value = PendingAudioRetry(
+                            file = recordedFile,
+                            durationSecs = durationSecs,
+                            language = lang,
+                            engineId = engine.id
+                        )
                     }
                 }
             }
         }
     }
 
-    fun retryPendingWhisperApi() {
+    fun retryPendingAudio() {
         val pending = _pendingRetry.value ?: return
+        val engine = enginesMap[pending.engineId] ?: whisperApiEngine
         _pendingRetry.value = null
+        speechManager.setError(null)
+        _statusLabel.value = if (uiLanguage.value == "en") "Retrying..." else "Reintentando..."
         viewModelScope.launch(Dispatchers.IO) {
-            val result = whisperApiEngine.transcribe(pending.file, pending.language)
+            val result = engine.transcribe(pending.file, pending.language)
             result.onSuccess { text ->
-                saveTranscription(text, whisperApiEngine.displayName, pending.durationSecs, source = "app")
-                speechManager.setLiveTranscript(text)
-                _statusLabel.value = "Inactivo"
+                val cleaned = text.trim()
+                if (cleaned.isNotEmpty()) {
+                    saveTranscription(cleaned, engine.displayName, pending.durationSecs, source = "app")
+                    speechManager.setLiveTranscript(cleaned)
+                    speechManager.setError(null)
+                    _statusLabel.value = "Inactivo"
+                } else {
+                    speechManager.setError(GeminiApiException.EmptyResponse().localizedMessage(uiLanguage.value))
+                    _statusLabel.value = if (uiLanguage.value == "en") "No speech detected" else "Sin voz detectada"
+                }
             }.onFailure { ex ->
-                speechManager.setError(ex.localizedMessage ?: "Error STT")
+                speechManager.setError(formatEngineError(ex))
+                _statusLabel.value = "Error STT"
                 _pendingRetry.value = pending
             }
         }
     }
 
+    fun retryPendingWhisperApi() {
+        retryPendingAudio()
+    }
+
     fun discardPendingAudio() {
+        val pending = _pendingRetry.value
         _pendingRetry.value = null
+        speechManager.setError(null)
+        if (pending != null) {
+            try {
+                if (pending.file.exists()) pending.file.delete()
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun formatEngineError(ex: Throwable): String {
+        val lang = uiLanguage.value
+        return when (ex) {
+            is GeminiApiException -> ex.localizedMessage(lang)
+            is WhisperApiException -> if (lang == "en") ex.messageEn else ex.messageEs
+            else -> ex.localizedMessage ?: if (lang == "en") "STT Error" else "Error STT"
+        }
     }
 
     fun processImportedFile(inputStream: InputStream, filename: String) {
@@ -345,7 +412,7 @@ class SttViewModel(application: Application) : AndroidViewModel(application) {
             } catch (ex: UnsupportedAudioFormatException) {
                 speechManager.setError("Formato no soportado: ${ex.detectedFormat}. ${ex.message}")
             } catch (e: Exception) {
-                speechManager.setError(e.localizedMessage ?: "Error procesando archivo")
+                speechManager.setError(formatEngineError(e))
             } finally {
                 _progressBar.value = null
                 _isFileTranscribing.value = false

@@ -1,11 +1,12 @@
 package com.robin.app.viewmodel
 
 import android.app.Application
-import android.content.Context
-import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.robin.app.RobinApplication
+import com.robin.app.api.GeminiApiException
+import com.robin.app.api.GeminiClient
+import com.robin.app.data.EnginePricing
 import com.robin.app.data.TranscriptionItem
 import com.robin.app.data.TranscriptionRepository
 import kotlinx.coroutines.Dispatchers
@@ -15,11 +16,20 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.OutputStream
 
+enum class GeminiRefineAction(val targetLangCode: String?, val targetLangEs: String) {
+    FIX_PUNCTUATION(null, ""),
+    TRANSLATE_ES("es", "español"),
+    TRANSLATE_EN("en", "inglés"),
+    TRANSLATE_PT("pt", "portugués"),
+    TRANSLATE_FR("fr", "francés")
+}
+
 class HistoryViewModel(application: Application) : AndroidViewModel(application) {
 
     private val container = (application as RobinApplication).container
     private val repository: TranscriptionRepository = container.transcriptionRepository
     private val settingsRepo = container.settingsRepository
+    private val secureStorage = container.secureStorage
 
     val uiLanguage = MutableStateFlow("es")
 
@@ -28,6 +38,13 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
     val selectedEngineFilter = MutableStateFlow("") // "" means all
     val selectedSourceFilter = MutableStateFlow("") // "" means all ("app", "ime", "widget", "file")
     val favoritesOnlyFilter = MutableStateFlow(false)
+
+    // Gemini refine UI states
+    private val _refiningItemId = MutableStateFlow<Int?>(null)
+    val refiningItemId: StateFlow<Int?> = _refiningItemId.asStateFlow()
+
+    private val _refineFeedback = MutableStateFlow<String?>(null)
+    val refineFeedback: StateFlow<String?> = _refineFeedback.asStateFlow()
 
     // Filtered Items Flow
     val filteredHistory: StateFlow<List<TranscriptionItem>> = combine(
@@ -58,9 +75,9 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         items.sumOf { it.durationSecs }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
 
+    // Centralized editable pricing table (includes Whisper API + Gemini estimates)
     val totalCloudCost: StateFlow<Double> = repository.allTranscriptions.map { items ->
-        items.filter { it.engine.contains("Whisper API", ignoreCase = true) }
-            .sumOf { it.durationSecs } * (0.006 / 60.0)
+        EnginePricing.estimateTotalCostUsd(items)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
 
     init {
@@ -68,6 +85,81 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
             settingsRepo.userSettingsFlow.collect { settings ->
                 uiLanguage.value = settings.uiLanguage
                 repository.enforceLimit(settings.maxHistoryItemsLimit)
+            }
+        }
+    }
+
+    fun clearRefineFeedback() {
+        _refineFeedback.value = null
+    }
+
+    /**
+     * Optional Gemini refinement on a saved history item (punctuation correction or translation).
+     * Creates a NEW history entry with engine "Gemini (refinado)", leaving the original untouched.
+     */
+    fun refineWithGemini(item: TranscriptionItem, action: GeminiRefineAction) {
+        if (_refiningItemId.value != null) return
+        val lang = uiLanguage.value
+
+        val apiKey = secureStorage.getDecrypted("gemini_api_key", "").trim()
+        if (apiKey.isBlank() || apiKey == "MY_GEMINI_API_KEY") {
+            _refineFeedback.value = GeminiApiException.InvalidKey(null).localizedMessage(lang)
+            return
+        }
+
+        if (!container.isNetworkAvailable()) {
+            _refineFeedback.value = GeminiApiException.NoNetwork().localizedMessage(lang)
+            return
+        }
+
+        _refiningItemId.value = item.id
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val model = settingsRepo.userSettingsFlow.first().geminiModelName
+                val prompt = when (action) {
+                    GeminiRefineAction.FIX_PUNCTUATION ->
+                        "Corrige únicamente la puntuación, mayúsculas y ortografía básica del siguiente texto manteniendo exactamente el mismo idioma y significado. Devuelve solo el texto corregido, sin comentarios:\n\n${item.text}"
+                    else ->
+                        "Traduce el siguiente texto al ${action.targetLangEs}. Devuelve solo la traducción, sin comentarios:\n\n${item.text}"
+                }
+
+                val result = GeminiClient.processTextWithGemini(
+                    prompt = prompt,
+                    apiKey = apiKey,
+                    model = model
+                )
+
+                result.onSuccess { refinedText ->
+                    val trimmed = refinedText.trim()
+                    if (trimmed.isNotEmpty()) {
+                        val refinedItem = TranscriptionItem(
+                            text = trimmed,
+                            timestamp = System.currentTimeMillis(),
+                            engine = "Gemini (refinado)",
+                            durationSecs = item.durationSecs,
+                            isFavorite = false,
+                            source = item.source,
+                            language = action.targetLangCode ?: item.language,
+                            audioPath = null
+                        )
+                        repository.insert(refinedItem)
+                        _refineFeedback.value = if (lang == "en") {
+                            "Saved refined entry with Gemini."
+                        } else {
+                            "Guardado nuevo elemento con Gemini (refinado)."
+                        }
+                    } else {
+                        _refineFeedback.value = GeminiApiException.EmptyResponse().localizedMessage(lang)
+                    }
+                }.onFailure { ex ->
+                    _refineFeedback.value = if (ex is GeminiApiException) {
+                        ex.localizedMessage(lang)
+                    } else {
+                        ex.localizedMessage ?: if (lang == "en") "Error refining with Gemini." else "Error al mejorar con Gemini."
+                    }
+                }
+            } finally {
+                _refiningItemId.value = null
             }
         }
     }

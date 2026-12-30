@@ -23,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -30,7 +31,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.robin.app.MainActivity.RobinTranslations
 import com.robin.app.data.TranscriptionItem
 import com.robin.app.ui.components.RobinHeaderSection
-import com.robin.app.ui.components.TextStyleWithSafeSize
+import com.robin.app.viewmodel.GeminiRefineAction
 import com.robin.app.viewmodel.HistoryViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -49,11 +50,20 @@ fun HistoryScreen(
     val uiLanguage by viewModel.uiLanguage.collectAsStateWithLifecycle()
 
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
-    val engineFilter by viewModel.selectedEngineFilter.collectAsStateWithLifecycle()
     val sourceFilter by viewModel.selectedSourceFilter.collectAsStateWithLifecycle()
     val favoritesOnly by viewModel.favoritesOnlyFilter.collectAsStateWithLifecycle()
+    val refiningItemId by viewModel.refiningItemId.collectAsStateWithLifecycle()
+    val refineFeedback by viewModel.refineFeedback.collectAsStateWithLifecycle()
 
     var exportFormatToSave by remember { mutableStateOf<String?>(null) }
+    var itemToRefine by remember { mutableStateOf<TranscriptionItem?>(null) }
+
+    LaunchedEffect(refineFeedback) {
+        refineFeedback?.let { msg ->
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            viewModel.clearRefineFeedback()
+        }
+    }
 
     // SAF Document creator for exporting
     val createDocumentLauncher = rememberLauncherForActivityResult(
@@ -235,12 +245,88 @@ fun HistoryScreen(
                 items(history, key = { it.id }) { item ->
                     HistoryItemCard(
                         item = item,
+                        uiLanguage = uiLanguage,
+                        isRefining = refiningItemId == item.id,
+                        refineEnabled = refiningItemId == null,
                         onToggleFavorite = { viewModel.toggleFavorite(item) },
-                        onDelete = { viewModel.deleteItem(item) }
+                        onDelete = { viewModel.deleteItem(item) },
+                        onRefineClick = { itemToRefine = item }
                     )
                 }
             }
         }
+    }
+
+    itemToRefine?.let { selectedItem ->
+        AlertDialog(
+            onDismissRequest = { itemToRefine = null },
+            title = {
+                Text(if (uiLanguage == "en") "Refine with Gemini" else "Mejorar con Gemini")
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = if (uiLanguage == "en") {
+                            "Creates a new history entry with engine \"Gemini (refinado)\" without modifying the original."
+                        } else {
+                            "Crea un elemento nuevo con motor \"Gemini (refinado)\" sin modificar el original."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.refineWithGemini(selectedItem, GeminiRefineAction.FIX_PUNCTUATION)
+                            itemToRefine = null
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (uiLanguage == "en") "Fix punctuation" else "Corregir puntuación")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.refineWithGemini(selectedItem, GeminiRefineAction.TRANSLATE_ES)
+                            itemToRefine = null
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (uiLanguage == "en") "Translate to Spanish" else "Traducir a Español")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.refineWithGemini(selectedItem, GeminiRefineAction.TRANSLATE_EN)
+                            itemToRefine = null
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (uiLanguage == "en") "Translate to English" else "Traducir a Inglés")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.refineWithGemini(selectedItem, GeminiRefineAction.TRANSLATE_PT)
+                            itemToRefine = null
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (uiLanguage == "en") "Translate to Portuguese" else "Traducir a Portugués")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.refineWithGemini(selectedItem, GeminiRefineAction.TRANSLATE_FR)
+                            itemToRefine = null
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (uiLanguage == "en") "Translate to French" else "Traducir a Francés")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { itemToRefine = null }) {
+                    Text(if (uiLanguage == "en") "Cancel" else "Cancelar")
+                }
+            }
+        )
     }
 }
 
@@ -261,8 +347,12 @@ fun MetricMiniCard(title: String, value: String, modifier: Modifier = Modifier) 
 @Composable
 fun HistoryItemCard(
     item: TranscriptionItem,
+    uiLanguage: String = "es",
+    isRefining: Boolean = false,
+    refineEnabled: Boolean = true,
     onToggleFavorite: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onRefineClick: () -> Unit = {}
 ) {
     val context = LocalContext.current
     Card(
@@ -337,30 +427,61 @@ fun HistoryItemCard(
 
             Spacer(modifier = Modifier.height(6.dp))
 
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                IconButton(
-                    onClick = {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        clipboard.setPrimaryClip(ClipData.newPlainText("Robin Transcript", item.text))
-                        Toast.makeText(context, "Copiado", Toast.LENGTH_SHORT).show()
-                    },
-                    modifier = Modifier.size(24.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = onRefineClick,
+                    enabled = refineEnabled && !isRefining,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.testTag("refine_gemini_button_${item.id}")
                 ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = "Copiar", modifier = Modifier.size(15.dp))
+                    if (isRefining) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.AutoAwesome,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (uiLanguage == "en") "Refine with Gemini" else "Mejorar con Gemini",
+                        fontSize = 11.sp
+                    )
                 }
-                Spacer(modifier = Modifier.width(8.dp))
-                IconButton(
-                    onClick = {
-                        val sendIntent = Intent().apply {
-                            action = Intent.ACTION_SEND
-                            putExtra(Intent.EXTRA_TEXT, item.text)
-                            type = "text/plain"
-                        }
-                        context.startActivity(Intent.createChooser(sendIntent, "Compartir transcripción"))
-                    },
-                    modifier = Modifier.size(24.dp)
-                ) {
-                    Icon(Icons.Default.Share, contentDescription = "Compartir", modifier = Modifier.size(15.dp))
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Robin Transcript", item.text))
+                            Toast.makeText(context, "Copiado", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.size(24.dp)
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = "Copiar", modifier = Modifier.size(15.dp))
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    IconButton(
+                        onClick = {
+                            val sendIntent = Intent().apply {
+                                action = Intent.ACTION_SEND
+                                putExtra(Intent.EXTRA_TEXT, item.text)
+                                type = "text/plain"
+                            }
+                            context.startActivity(Intent.createChooser(sendIntent, "Compartir transcripción"))
+                        },
+                        modifier = Modifier.size(24.dp)
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = "Compartir", modifier = Modifier.size(15.dp))
+                    }
                 }
             }
         }

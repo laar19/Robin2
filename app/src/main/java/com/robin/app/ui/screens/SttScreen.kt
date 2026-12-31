@@ -214,13 +214,6 @@ fun SttScreen(
                 sttStatus != SttStatus.TRANSCRIBING &&
                 sttStatus != SttStatus.DECODING
 
-            VoiceLanguageSelector(
-                selectedLanguage = currentLanguage,
-                uiLanguage = uiLanguage,
-                enabled = isVoiceLanguageEnabled,
-                onLanguageSelected = { viewModel.setAudioLanguage(it) }
-            )
-
             // Native Engines Status Card
             val hasAnyLocalModel = isVoskDownloaded || isWhisperDownloaded || isPiperDownloaded
             Card(
@@ -406,6 +399,13 @@ fun SttScreen(
                     }
                 }
             }
+
+            VoiceLanguageSelector(
+                selectedLanguage = currentLanguage,
+                uiLanguage = uiLanguage,
+                enabled = isVoiceLanguageEnabled,
+                onLanguageSelected = { viewModel.setAudioLanguage(it) }
+            )
 
             // Big Record Button
             Box(

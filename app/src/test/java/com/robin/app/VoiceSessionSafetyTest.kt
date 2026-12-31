@@ -250,12 +250,16 @@ class VoiceSessionSafetyTest {
         try {
             controller.create()
             ime.onCreateInputView()
+            testScheduler.runCurrent() // onCreate claims dCreate
+            dCreate.complete(RobinUserSettings(uiLanguage = "es", audioLanguage = "es"))
+            testScheduler.runCurrent()
 
             ime.toggleSpeechRecognition() // start #1 (es)
-            ime.toggleSpeechRecognition() // stop
+            testScheduler.runCurrent() // start #1 claims d1
+            ime.toggleSpeechRecognition() // stop (cancels start #1)
             ime.toggleSpeechRecognition() // start #2 (en)
+            testScheduler.runCurrent() // start #2 claims d2
 
-            dCreate.complete(RobinUserSettings(uiLanguage = "es", audioLanguage = "es"))
             d1.complete(RobinUserSettings(uiLanguage = "es", audioLanguage = "es"))
             d2.complete(RobinUserSettings(uiLanguage = "en", audioLanguage = "en"))
             advanceUntilIdle()

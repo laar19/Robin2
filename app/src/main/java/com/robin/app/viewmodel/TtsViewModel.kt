@@ -64,6 +64,9 @@ class TtsViewModel @JvmOverloads constructor(
     private val utteranceCounter = AtomicLong(0L)
     @Volatile
     private var activeUtteranceId: String? = null
+    private val piperRequestCounter = AtomicLong(0L)
+    @Volatile
+    private var activePiperRequestId: Long = 0L
     private var piperJob: Job? = null
 
     private val _currentTtsSpeechRate = MutableStateFlow(1.0f)
@@ -354,6 +357,8 @@ class TtsViewModel @JvmOverloads constructor(
             activeUtteranceId = null
             _isSpeaking.value = false
             try { tts?.stop() } catch (_: Exception) {}
+            val myPiperRequestId = piperRequestCounter.incrementAndGet()
+            activePiperRequestId = myPiperRequestId
             piperJob?.cancel()
 
             piperJob = viewModelScope.launch(mainDispatcher) {
@@ -361,10 +366,13 @@ class TtsViewModel @JvmOverloads constructor(
                 _statusLabel.value = if (isEnUi()) "Generating..." else "Generando..."
                 try {
                     val result = piperEngine.speak(text, lang, _currentTtsSpeechRate.value)
+                    if (activePiperRequestId != myPiperRequestId) return@launch
                     result.onSuccess {
+                        activePiperRequestId = 0L
                         hasCustomStatus = false
                         _statusLabel.value = idleLabel()
                     }.onFailure { ex ->
+                        activePiperRequestId = 0L
                         hasCustomStatus = true
                         _statusLabel.value = if (isEnUi()) "Piper Error" else "Error Piper"
                         _errorMessage.value = ex.localizedMessage ?: if (isEnUi()) {
@@ -374,8 +382,11 @@ class TtsViewModel @JvmOverloads constructor(
                         }
                     }
                 } catch (_: CancellationException) {
-                    hasCustomStatus = false
-                    _statusLabel.value = idleLabel()
+                    if (activePiperRequestId == myPiperRequestId) {
+                        activePiperRequestId = 0L
+                        hasCustomStatus = false
+                        _statusLabel.value = idleLabel()
+                    }
                 }
             }
             return
@@ -394,6 +405,7 @@ class TtsViewModel @JvmOverloads constructor(
         }
 
         // Stop any running Piper audio before starting Android TTS
+        activePiperRequestId = 0L
         piperJob?.cancel()
         piperJob = null
         piperEngine.stopPlayback()
@@ -461,6 +473,7 @@ class TtsViewModel @JvmOverloads constructor(
 
     fun stopSpeaking() {
         activeUtteranceId = null
+        activePiperRequestId = 0L
         piperJob?.cancel()
         piperJob = null
         piperEngine.stopPlayback()
@@ -493,6 +506,7 @@ class TtsViewModel @JvmOverloads constructor(
     override fun onCleared() {
         super.onCleared()
         activeUtteranceId = null
+        activePiperRequestId = 0L
         piperJob?.cancel()
         piperJob = null
         piperEngine.release()

@@ -17,6 +17,8 @@ import com.robin.app.speech.MemoryUtils
 import com.robin.app.speech.ModelDownloadManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -307,6 +309,9 @@ class PiperEngine(
 
             _lastGeneratedAudioFile.value = targetFile
             _isGenerating.value = false
+
+            // Do not start playback if the coroutine was cancelled while generating.
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
 
             val player = audioPlayerOverride
             if (player != null) {

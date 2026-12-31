@@ -14,7 +14,14 @@ import com.robin.app.MainActivity
 import com.robin.app.RobinApplication
 import com.robin.app.speech.floating.FloatingVoiceService
 import com.robin.app.ui.navigation.Screen
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 /**
@@ -40,19 +47,31 @@ class QuickTileVoiceService : TileService() {
 
     internal var overlayPermissionOverride: (() -> Boolean)? = null
     internal var launchIntentOverride: ((Intent) -> Unit)? = null
+    internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    internal var mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate
+    private val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private fun uiLang(): String {
-        val repo = (application as? RobinApplication)?.container?.settingsRepository
-        if (repo != null) {
-            return try {
-                kotlinx.coroutines.runBlocking {
-                    repo.userSettingsFlow.first().uiLanguage
-                }
+    @Volatile
+    private var cachedUiLanguage: String =
+        if (Locale.getDefault().language == "en") "en" else "es"
+
+    private fun uiLang(): String = cachedUiLanguage
+
+    private fun refreshUiLanguageAsync() {
+        val repo = (application as? RobinApplication)?.container?.settingsRepository ?: return
+        tileScope.launch(ioDispatcher) {
+            val loaded = try {
+                repo.userSettingsFlow.first().uiLanguage
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (_: Exception) {
-                if (Locale.getDefault().language == "en") "en" else "es"
+                return@launch
+            }
+            withContext(mainDispatcher) {
+                cachedUiLanguage = loaded
+                updateTileState()
             }
         }
-        return if (Locale.getDefault().language == "en") "en" else "es"
     }
 
     private fun canDrawOverlaysCompat(): Boolean =
@@ -61,6 +80,12 @@ class QuickTileVoiceService : TileService() {
     override fun onStartListening() {
         super.onStartListening()
         updateTileState()
+        refreshUiLanguageAsync()
+    }
+
+    override fun onDestroy() {
+        tileScope.cancel()
+        super.onDestroy()
     }
 
     override fun onClick() {

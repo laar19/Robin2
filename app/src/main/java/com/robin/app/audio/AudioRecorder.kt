@@ -153,6 +153,9 @@ class AudioRecorder(
      * Optional callback invoked with real-time PCM buffers for live streaming speech recognition (Vosk).
      */
     override var pcmCallback: ((buffer: ShortArray, readSize: Int) -> Unit)? = null
+    internal var uiLanguage: String = "es"
+
+    private fun isEnUi(): Boolean = uiLanguage.equals("en", ignoreCase = true)
 
     /**
      * Starts recording audio to a WAV file in context.cacheDir/recordings/.
@@ -161,7 +164,12 @@ class AudioRecorder(
     @Synchronized
     override fun start(): Result<File> {
         if (_isRecording.value) {
-            return Result.failure(IllegalStateException("La grabación ya está en curso / Recording is already in progress"))
+            return Result.failure(
+                IllegalStateException(
+                    if (isEnUi()) "Recording is already in progress"
+                    else "La grabación ya está en curso"
+                )
+            )
         }
 
         // 1. Verify RECORD_AUDIO permission
@@ -170,7 +178,7 @@ class AudioRecorder(
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasPermission) {
-            val msg = "Permiso de micrófono no concedido / Microphone permission not granted"
+            val msg = if (isEnUi()) "Microphone permission not granted" else "Permiso de micrófono no concedido"
             Log.e(TAG, msg)
             return Result.failure(SecurityException(msg))
         }
@@ -182,7 +190,7 @@ class AudioRecorder(
         val minBufferSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT)
         if (minBufferSize == AudioRecord.ERROR || minBufferSize == AudioRecord.ERROR_BAD_VALUE) {
             abandonAudioFocus()
-            val msg = "Parámetros de audio no soportados por el hardware / Audio parameters not supported by device"
+            val msg = if (isEnUi()) "Audio parameters not supported by device" else "Parámetros de audio no soportados por el hardware"
             Log.e(TAG, msg)
             return Result.failure(IllegalStateException(msg))
         }
@@ -198,7 +206,11 @@ class AudioRecorder(
             )
         } catch (e: Exception) {
             abandonAudioFocus()
-            val msg = "Micrófono ocupado por otra app o no disponible / Microphone occupied by another app or unavailable"
+            val msg = if (isEnUi()) {
+                "Microphone occupied by another app or unavailable"
+            } else {
+                "Micrófono ocupado por otra app o no disponible"
+            }
             Log.e(TAG, msg, e)
             return Result.failure(IllegalStateException(msg, e))
         }
@@ -206,7 +218,11 @@ class AudioRecorder(
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
             recorder.release()
             abandonAudioFocus()
-            val msg = "Micrófono no disponible o bloqueado por otra aplicación / Microphone not initialized or blocked"
+            val msg = if (isEnUi()) {
+                "Microphone not initialized or blocked by another app"
+            } else {
+                "Micrófono no disponible o bloqueado por otra aplicación"
+            }
             Log.e(TAG, msg)
             return Result.failure(IllegalStateException(msg))
         }
@@ -216,7 +232,11 @@ class AudioRecorder(
         } catch (e: Exception) {
             recorder.release()
             abandonAudioFocus()
-            val msg = "Error al iniciar captura de audio / Failed to start recording: ${e.message}"
+            val msg = if (isEnUi()) {
+                "Failed to start recording: ${e.message}"
+            } else {
+                "Error al iniciar captura de audio: ${e.message}"
+            }
             Log.e(TAG, msg, e)
             return Result.failure(IllegalStateException(msg, e))
         }

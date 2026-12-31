@@ -134,7 +134,15 @@ open class SettingsRepository(
         update { it[KEY_DEFAULT_TTS_ENGINE] = engine }
     }
 
-    suspend fun setAudioLanguage(lang: String) {
-        update { it[KEY_AUDIO_LANGUAGE] = lang }
+    open suspend fun setAudioLanguage(lang: String) {
+        update { it[KEY_AUDIO_LANGUAGE] = normalizeAudioLanguage(lang) }
     }
+}
+
+fun normalizeAudioLanguage(lang: String): String {
+    return if (lang.trim().lowercase().startsWith("en")) "en" else "es"
+}
+
+fun audioLanguageToBcp47(lang: String): String {
+    return if (normalizeAudioLanguage(lang) == "en") "en-US" else "es-ES"
 }

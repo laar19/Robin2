@@ -40,16 +40,26 @@ class WhisperLocalEngine(
         /**
          * Verifies all required Whisper model files exist, are regular files, and are non-empty.
          */
-        internal fun validateModelFiles(dir: File): Triple<File, File, File> {
+        internal fun validateModelFiles(dir: File, uiLanguage: String = "es"): Triple<File, File, File> {
+            val isEn = uiLanguage.equals("en", ignoreCase = true)
             if (!dir.exists() || !dir.isDirectory) {
-                throw IllegalStateException("Carpeta de modelo Whisper inválida: ${dir.absolutePath}")
+                throw IllegalStateException(
+                    if (isEn) "Invalid Whisper model directory: ${dir.absolutePath}"
+                    else "Carpeta de modelo Whisper inválida: ${dir.absolutePath}"
+                )
             }
 
             fun requireNonEmpty(vararg candidates: File, label: String): File {
                 val found = candidates.firstOrNull { it.exists() && it.isFile }
-                    ?: throw IllegalStateException("No se encontró archivo $label en ${dir.absolutePath}")
+                    ?: throw IllegalStateException(
+                        if (isEn) "Missing file $label in ${dir.absolutePath}"
+                        else "No se encontró archivo $label en ${dir.absolutePath}"
+                    )
                 if (found.length() <= 0L) {
-                    throw IllegalStateException("Archivo $label está vacío: ${found.absolutePath}")
+                    throw IllegalStateException(
+                        if (isEn) "File $label is empty: ${found.absolutePath}"
+                        else "Archivo $label está vacío: ${found.absolutePath}"
+                    )
                 }
                 return found
             }
@@ -72,6 +82,7 @@ class WhisperLocalEngine(
         }
     }
 
+    internal var uiLanguage: String = "es"
     override val id: String = "whisper_cpp" // Matches UI engine key
     override val displayName: String = "Whisper Local (Offline)"
 
@@ -133,16 +144,18 @@ class WhisperLocalEngine(
         cachedRecognizer = null
 
         val dir = resolveModelDir()
-            ?: throw IllegalStateException("Modelo Whisper Tiny no está instalado. Por favor descárgalo en Ajustes.")
+            ?: throw IllegalStateException(
+                if (uiLanguage.equals("en", ignoreCase = true)) {
+                    "Whisper Tiny model is not installed. Please download it in Settings."
+                } else {
+                    "Modelo Whisper Tiny no está instalado. Por favor descárgalo en Ajustes."
+                }
+            )
 
-        val (encoderFile, decoderFile, tokensFile) = validateModelFiles(dir)
+        val (encoderFile, decoderFile, tokensFile) = validateModelFiles(dir, uiLanguage)
 
-        val whisperLang = when (lang.lowercase()) {
+        val whisperLang = when (com.robin.app.data.normalizeAudioLanguage(lang)) {
             "en" -> "en"
-            "es" -> "es"
-            "pt" -> "pt"
-            "fr" -> "fr"
-            "de" -> "de"
             else -> "es"
         }
 
@@ -178,8 +191,14 @@ class WhisperLocalEngine(
     }
 
     override suspend fun transcribe(file: File, lang: String): Result<String> = withContext(Dispatchers.IO) {
+        val isEn = uiLanguage.equals("en", ignoreCase = true)
         if (!file.exists() || file.length() <= 12L) {
-            return@withContext Result.failure(IllegalArgumentException("Archivo de audio vacío o inexistente"))
+            return@withContext Result.failure(
+                IllegalArgumentException(
+                    if (isEn) "Audio file is empty or does not exist"
+                    else "Archivo de audio vacío o inexistente"
+                )
+            )
         }
 
         try {
@@ -187,10 +206,15 @@ class WhisperLocalEngine(
             val coroutineCtx = currentCoroutineContext()
             val transcriptParts = mutableListOf<String>()
 
-            WavReader.openFloatSampleStream(file).use { sampleStream ->
+            WavReader.openFloatSampleStream(file, uiLanguage).use { sampleStream ->
                 val sampleRate = sampleStream.header.sampleRate
                 if (sampleStream.header.dataSizeBytes <= 0L) {
-                    return@withContext Result.failure(IllegalArgumentException("El archivo WAV no contiene muestras de audio"))
+                    return@withContext Result.failure(
+                        IllegalArgumentException(
+                            if (isEn) "The WAV file contains no audio samples"
+                            else "El archivo WAV no contiene muestras de audio"
+                        )
+                    )
                 }
 
                 WhisperAudioChunker.forEachChunk(

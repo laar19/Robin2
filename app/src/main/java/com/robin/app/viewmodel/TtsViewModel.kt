@@ -3,14 +3,21 @@ package com.robin.app.viewmodel
 import android.app.Application
 import android.content.Context
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.robin.app.RobinApplication
+import com.robin.app.data.SettingsRepository
+import com.robin.app.data.normalizeAudioLanguage
 import com.robin.app.speech.DownloadStatus
 import com.robin.app.speech.ModelDownloadManager
 import com.robin.app.speech.ModelState
 import com.robin.app.tts.PiperEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -20,13 +27,21 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
-class TtsViewModel(application: Application) : AndroidViewModel(application) {
+class TtsViewModel @JvmOverloads constructor(
+    application: Application,
+    settingsRepoOverride: SettingsRepository? = null,
+    piperEngineOverride: PiperEngine? = null,
+    initializeSystemTts: Boolean = true,
+    private val observeCatalogUpdates: Boolean = true,
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate
+) : AndroidViewModel(application) {
     private val TAG = "TtsViewModel"
 
     private val container = (application as RobinApplication).container
-    val piperEngine: PiperEngine = container.piperEngine
-    private val settingsRepo = container.settingsRepository
+    val piperEngine: PiperEngine = piperEngineOverride ?: container.piperEngine
+    private val settingsRepo: SettingsRepository = settingsRepoOverride ?: container.settingsRepository
 
     private var tts: TextToSpeech? = null
     private val _ttsInitialized = MutableStateFlow(false)
@@ -36,10 +51,23 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
     val currentLanguage = MutableStateFlow("es")
     val uiLanguage = MutableStateFlow("es")
     private var latestWifiOnly = false
+    private val audioLanguageLock = Any()
+    private var pendingAudioLanguage: String? = null
 
     val isPiperGenerating: StateFlow<Boolean> = piperEngine.isGenerating
     val isPiperPlaying: StateFlow<Boolean> = piperEngine.isPlaying
     val lastGeneratedPiperFile: StateFlow<File?> = piperEngine.lastGeneratedAudioFile
+
+    private val _isSpeaking = MutableStateFlow(false)
+    val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
+
+    private val utteranceCounter = AtomicLong(0L)
+    @Volatile
+    private var activeUtteranceId: String? = null
+    private val piperRequestCounter = AtomicLong(0L)
+    @Volatile
+    private var activePiperRequestId: Long = 0L
+    private var piperJob: Job? = null
 
     private val _currentTtsSpeechRate = MutableStateFlow(1.0f)
     val currentTtsSpeechRate: StateFlow<Float> = _currentTtsSpeechRate.asStateFlow()
@@ -60,32 +88,165 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
     val isPiperDownloaded = MutableStateFlow(false)
     val modelStatesMap = MutableStateFlow<Map<String, ModelState>>(emptyMap())
 
-    init {
-        // Init Android native TTS
-        try {
-            tts = TextToSpeech(application) { status ->
-                if (status == TextToSpeech.SUCCESS) {
-                    _ttsInitialized.value = true
+    private fun idleLabel(lang: String = uiLanguage.value): String =
+        if (lang.equals("en", ignoreCase = true)) "Idle" else "Inactivo"
+
+    private fun speakingLabel(lang: String = uiLanguage.value): String =
+        if (lang.equals("en", ignoreCase = true)) "Speaking..." else "Hablando..."
+
+    private fun playingLabel(lang: String = uiLanguage.value): String =
+        if (lang.equals("en", ignoreCase = true)) "Playing..." else "Reproduciendo..."
+
+    private fun isEnUi(): Boolean = uiLanguage.value.equals("en", ignoreCase = true)
+
+    private fun postOnMain(block: () -> Unit) {
+        viewModelScope.launch(mainDispatcher) {
+            block()
+        }
+    }
+
+    internal fun createUtteranceProgressListener(): UtteranceProgressListener {
+        return object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {
+                postOnMain {
+                    if (utteranceId == null || utteranceId != activeUtteranceId) return@postOnMain
+                    _errorMessage.value = null
+                    _isSpeaking.value = true
+                    hasCustomStatus = true
+                    _statusLabel.value = speakingLabel()
                 }
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed initializing TextToSpeech", e)
+
+            override fun onDone(utteranceId: String?) {
+                postOnMain {
+                    if (utteranceId == null || utteranceId != activeUtteranceId) return@postOnMain
+                    activeUtteranceId = null
+                    _isSpeaking.value = false
+                    hasCustomStatus = false
+                    _statusLabel.value = idleLabel()
+                }
+            }
+
+            override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                postOnMain {
+                    if (utteranceId == null || utteranceId != activeUtteranceId) return@postOnMain
+                    activeUtteranceId = null
+                    _isSpeaking.value = false
+                    hasCustomStatus = false
+                    _statusLabel.value = idleLabel()
+                }
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) {
+                handleUtteranceError(utteranceId, null)
+            }
+
+            override fun onError(utteranceId: String?, errorCode: Int) {
+                handleUtteranceError(utteranceId, errorCode)
+            }
+        }
+    }
+
+    private fun handleUtteranceError(utteranceId: String?, errorCode: Int?) {
+        postOnMain {
+            if (utteranceId == null || utteranceId != activeUtteranceId) return@postOnMain
+            activeUtteranceId = null
+            _isSpeaking.value = false
+            hasCustomStatus = true
+            _statusLabel.value = if (isEnUi()) "TTS Error" else "Error TTS"
+            val suffix = if (errorCode != null) " ($errorCode)" else ""
+            _errorMessage.value = if (isEnUi()) {
+                "Android TTS playback error$suffix."
+            } else {
+                "Error de reproducción en Android TTS$suffix."
+            }
+        }
+    }
+
+    internal fun attachSystemTtsForTest(testTts: TextToSpeech?, initialized: Boolean = true): UtteranceProgressListener {
+        val listener = createUtteranceProgressListener()
+        tts = testTts
+        _ttsInitialized.value = initialized
+        try {
+            testTts?.setOnUtteranceProgressListener(listener)
+        } catch (_: Exception) {
+        }
+        return listener
+    }
+
+    init {
+        if (initializeSystemTts) {
+            try {
+                tts = TextToSpeech(application) { status ->
+                    if (status == TextToSpeech.SUCCESS) {
+                        tts?.setOnUtteranceProgressListener(createUtteranceProgressListener())
+                        _ttsInitialized.value = true
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed initializing TextToSpeech", e)
+            }
         }
 
         viewModelScope.launch {
             settingsRepo.userSettingsFlow.collect { settings ->
                 uiLanguage.value = settings.uiLanguage
-                currentLanguage.value = settings.audioLanguage
+                val incomingAudio = normalizeAudioLanguage(settings.audioLanguage)
+                val audioToApply = synchronized(audioLanguageLock) {
+                    when (val pending = pendingAudioLanguage) {
+                        null -> incomingAudio
+                        incomingAudio -> {
+                            pendingAudioLanguage = null
+                            incomingAudio
+                        }
+                        else -> pending
+                    }
+                }
+                val audioChanged = currentLanguage.value != audioToApply
+                currentLanguage.value = audioToApply
                 chosenTtsEngine.value = settings.defaultTtsEngine
                 latestWifiOnly = settings.downloadWifiOnly
                 if (!hasCustomStatus) {
-                    _statusLabel.value = if (settings.uiLanguage == "en") "Idle" else "Inactivo"
+                    _statusLabel.value = idleLabel(settings.uiLanguage)
+                }
+                if (audioChanged) {
+                    checkPiperStatus()
                 }
             }
         }
 
+        viewModelScope.launch(mainDispatcher) {
+            piperEngine.isPlaying.collect { playing ->
+                if (playing) {
+                    hasCustomStatus = true
+                    _statusLabel.value = playingLabel()
+                } else if (hasCustomStatus &&
+                    (_statusLabel.value == "Playing..." || _statusLabel.value == "Reproduciendo..." ||
+                        _statusLabel.value == "Playing Piper..." || _statusLabel.value == "Reproduciendo Piper...")
+                ) {
+                    hasCustomStatus = false
+                    _statusLabel.value = idleLabel()
+                }
+            }
+        }
+
+        if (observeCatalogUpdates) {
+            checkPiperStatus()
+            initPiperObservers()
+        }
+    }
+
+    fun setAudioLanguage(lang: String) {
+        val normalized = normalizeAudioLanguage(lang)
+        synchronized(audioLanguageLock) {
+            pendingAudioLanguage = normalized
+        }
+        currentLanguage.value = normalized
         checkPiperStatus()
-        initPiperObservers()
+        viewModelScope.launch {
+            settingsRepo.setAudioLanguage(normalized)
+        }
     }
 
     fun refreshModelStates() {
@@ -128,7 +289,7 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                             ) {
                                 hasCustomStatus = false
-                                _statusLabel.value = if (uiLanguage.value == "en") "Idle" else "Inactivo"
+                                _statusLabel.value = idleLabel()
                             }
                         }
                         else -> Unit
@@ -140,8 +301,8 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
 
     fun checkPiperStatus() {
         val app = getApplication<Application>()
-        isPiperDownloaded.value = ModelDownloadManager.isModelDownloaded(app, ModelDownloadManager.PIPER_ES) ||
-                ModelDownloadManager.isModelDownloaded(app, ModelDownloadManager.PIPER_EN)
+        val modelId = piperEngine.getModelIdForLanguage(currentLanguage.value)
+        isPiperDownloaded.value = ModelDownloadManager.isModelDownloaded(app, modelId)
     }
 
     fun setSpeechRate(rate: Float) {
@@ -164,9 +325,9 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val wifiOnly = ModelDownloadManager.enqueueDownloadRespectingSettings(app, modelId, settingsRepo)
             _statusLabel.value = if (wifiOnly && ModelDownloadManager.isMeteredOrNonWifi(app)) {
-                if (uiLanguage.value == "en") "Waiting for Wi-Fi" else "Esperando Wi-Fi"
+                if (isEnUi()) "Waiting for Wi-Fi" else "Esperando Wi-Fi"
             } else {
-                if (uiLanguage.value == "en") "Downloading..." else "Descargando..."
+                if (isEnUi()) "Downloading..." else "Descargando..."
             }
         }
     }
@@ -174,32 +335,57 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
     fun speakText(text: String) {
         if (text.isBlank()) return
 
+        _errorMessage.value = null
+
         if (chosenTtsEngine.value == "piper") {
-            val lang = currentLanguage.value
+            val lang = normalizeAudioLanguage(currentLanguage.value)
             val isAvail = piperEngine.isAvailable(lang)
             if (!isAvail) {
                 val modelId = piperEngine.getModelIdForLanguage(lang)
-                val msg = if (uiLanguage.value == "en")
-                    "Piper voice for '$lang' ($modelId) is not installed. Please download it."
+                val langTag = lang.uppercase()
+                val msg = if (isEnUi())
+                    "Piper voice for $langTag ($modelId) is not installed. Please download it."
                 else
-                    "La voz de Piper para '$lang' ($modelId) no está instalada. Por favor descárgala."
-                _statusLabel.value = if (uiLanguage.value == "en") "Model missing" else "Falta modelo"
+                    "La voz de Piper para $langTag ($modelId) no está instalada. Por favor descárgala."
+                hasCustomStatus = true
+                _statusLabel.value = if (isEnUi()) "Model missing" else "Falta modelo"
                 _errorMessage.value = msg
                 return
             }
 
-            viewModelScope.launch {
+            // Cancel any previous Piper or Android TTS playback cleanly
+            activeUtteranceId = null
+            _isSpeaking.value = false
+            try { tts?.stop() } catch (_: Exception) {}
+            val myPiperRequestId = piperRequestCounter.incrementAndGet()
+            activePiperRequestId = myPiperRequestId
+            piperJob?.cancel()
+
+            piperJob = viewModelScope.launch(mainDispatcher) {
                 hasCustomStatus = true
-                _statusLabel.value = if (uiLanguage.value == "en") "Generating..." else "Generando..."
-                val result = piperEngine.speak(text, lang, _currentTtsSpeechRate.value)
-                result.onSuccess {
-                    _statusLabel.value = if (uiLanguage.value == "en") "Playing Piper..." else "Reproduciendo Piper..."
-                }.onFailure { ex ->
-                    _statusLabel.value = if (uiLanguage.value == "en") "Piper Error" else "Error Piper"
-                    _errorMessage.value = ex.localizedMessage ?: if (uiLanguage.value == "en") {
-                        "Error synthesizing with Piper"
-                    } else {
-                        "Error al sintetizar con Piper"
+                _statusLabel.value = if (isEnUi()) "Generating..." else "Generando..."
+                try {
+                    val result = piperEngine.speak(text, lang, _currentTtsSpeechRate.value)
+                    if (activePiperRequestId != myPiperRequestId) return@launch
+                    result.onSuccess {
+                        activePiperRequestId = 0L
+                        hasCustomStatus = false
+                        _statusLabel.value = idleLabel()
+                    }.onFailure { ex ->
+                        activePiperRequestId = 0L
+                        hasCustomStatus = true
+                        _statusLabel.value = if (isEnUi()) "Piper Error" else "Error Piper"
+                        _errorMessage.value = ex.localizedMessage ?: if (isEnUi()) {
+                            "Error synthesizing with Piper"
+                        } else {
+                            "Error al sintetizar con Piper"
+                        }
+                    }
+                } catch (_: CancellationException) {
+                    if (activePiperRequestId == myPiperRequestId) {
+                        activePiperRequestId = 0L
+                        hasCustomStatus = false
+                        _statusLabel.value = idleLabel()
                     }
                 }
             }
@@ -209,8 +395,8 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
         val systemTts = tts
         if (systemTts == null || !_ttsInitialized.value) {
             hasCustomStatus = true
-            _statusLabel.value = if (uiLanguage.value == "en") "TTS not ready" else "TTS no listo"
-            _errorMessage.value = if (uiLanguage.value == "en") {
+            _statusLabel.value = if (isEnUi()) "TTS not ready" else "TTS no listo"
+            _errorMessage.value = if (isEnUi()) {
                 "Native TTS engine is not ready."
             } else {
                 "El motor TTS nativo no está listo."
@@ -218,23 +404,87 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val locale = when (currentLanguage.value) {
-            "en" -> Locale.US
-            "pt" -> Locale("pt", "BR")
-            "fr" -> Locale.FRANCE
-            "de" -> Locale.GERMANY
-            else -> Locale("es", "ES")
-        }
+        // Stop any running Piper audio before starting Android TTS
+        activePiperRequestId = 0L
+        piperJob?.cancel()
+        piperJob = null
+        piperEngine.stopPlayback()
+
+        val audioLang = normalizeAudioLanguage(currentLanguage.value)
+        val locale = if (audioLang == "en") Locale.US else Locale("es", "ES")
+        val langTag = audioLang.uppercase()
 
         try {
-            systemTts.language = locale
+            val langResult = systemTts.setLanguage(locale)
+            if (langResult == TextToSpeech.LANG_MISSING_DATA) {
+                activeUtteranceId = null
+                _isSpeaking.value = false
+                hasCustomStatus = true
+                _statusLabel.value = if (isEnUi()) "Language data missing" else "Faltan datos de idioma"
+                _errorMessage.value = if (isEnUi()) {
+                    "Android TTS voice data for $langTag is missing. Install it in system voice settings or use Piper."
+                } else {
+                    "Faltan los datos de voz de Android TTS para $langTag. Instálalos en los ajustes de voz del sistema o usa Piper."
+                }
+                return
+            }
+            if (langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                activeUtteranceId = null
+                _isSpeaking.value = false
+                hasCustomStatus = true
+                _statusLabel.value = if (isEnUi()) "Language not supported" else "Idioma no compatible"
+                _errorMessage.value = if (isEnUi()) {
+                    "Language $langTag is not supported by Android TTS. Use Piper instead."
+                } else {
+                    "El idioma $langTag no es compatible con Android TTS. Usa Piper."
+                }
+                return
+            }
+
             systemTts.setSpeechRate(_currentTtsSpeechRate.value)
             systemTts.setPitch(_currentTtsPitch.value)
-            systemTts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "robin_tts")
-            _statusLabel.value = if (uiLanguage.value == "en") "Speaking..." else "Hablando..."
+
+            val utteranceId = "robin_tts_${utteranceCounter.incrementAndGet()}"
+            activeUtteranceId = utteranceId
+            val speakResult = systemTts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            if (speakResult == TextToSpeech.ERROR) {
+                activeUtteranceId = null
+                _isSpeaking.value = false
+                hasCustomStatus = true
+                _statusLabel.value = if (isEnUi()) "TTS Error" else "Error TTS"
+                _errorMessage.value = if (isEnUi()) {
+                    "Android TTS could not start speaking."
+                } else {
+                    "Android TTS no pudo iniciar la lectura."
+                }
+            } else {
+                _isSpeaking.value = true
+                hasCustomStatus = true
+                _statusLabel.value = speakingLabel()
+            }
         } catch (e: Exception) {
-            _errorMessage.value = e.localizedMessage
+            activeUtteranceId = null
+            _isSpeaking.value = false
+            hasCustomStatus = true
+            _statusLabel.value = if (isEnUi()) "TTS Error" else "Error TTS"
+            _errorMessage.value = e.localizedMessage ?: if (isEnUi()) "Android TTS error." else "Error de Android TTS."
         }
+    }
+
+    fun stopSpeaking() {
+        activeUtteranceId = null
+        activePiperRequestId = 0L
+        piperJob?.cancel()
+        piperJob = null
+        piperEngine.stopPlayback()
+        try {
+            tts?.stop()
+        } catch (_: Exception) {
+        }
+        _isSpeaking.value = false
+        _errorMessage.value = null
+        hasCustomStatus = false
+        _statusLabel.value = idleLabel()
     }
 
     fun shareExportedPiperAudio(context: Context) {
@@ -242,7 +492,7 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
         if (file != null && file.exists()) {
             piperEngine.shareAudio(context, file)
         } else {
-            _errorMessage.value = if (uiLanguage.value == "en")
+            _errorMessage.value = if (isEnUi())
                 "No generated Piper audio available to export. Synthesize speech first."
             else
                 "No hay audio de Piper generado para exportar. Sintetiza primero."
@@ -255,6 +505,10 @@ class TtsViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        activeUtteranceId = null
+        activePiperRequestId = 0L
+        piperJob?.cancel()
+        piperJob = null
         piperEngine.release()
         try {
             tts?.stop()

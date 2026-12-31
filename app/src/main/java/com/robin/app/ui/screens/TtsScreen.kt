@@ -13,6 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -24,6 +25,7 @@ import com.robin.app.ui.components.BackgroundDownloadNoticeCard
 import com.robin.app.ui.components.OnResumeEffect
 import com.robin.app.ui.components.RobinHeaderSection
 import com.robin.app.ui.components.TextStyleWithSafeSize
+import com.robin.app.ui.components.VoiceLanguageSelector
 import com.robin.app.ui.components.rememberRunAfterOptionalNotificationPermission
 import com.robin.app.ui.components.verticalScrollAndCompactLayout
 import com.robin.app.viewmodel.TtsViewModel
@@ -36,19 +38,28 @@ fun TtsScreen(
     val context = LocalContext.current
     var textToSpeak by remember { mutableStateOf("") }
     val currentTtsEngine by viewModel.chosenTtsEngine.collectAsStateWithLifecycle()
+    val currentLanguage by viewModel.currentLanguage.collectAsStateWithLifecycle()
+    val voiceLangTag = currentLanguage.uppercase()
+    val piperModelId = if (currentLanguage.equals("en", ignoreCase = true)) {
+        ModelDownloadManager.PIPER_EN
+    } else {
+        ModelDownloadManager.PIPER_ES
+    }
     val speechRate by viewModel.currentTtsSpeechRate.collectAsStateWithLifecycle()
     val pitch by viewModel.currentTtsPitch.collectAsStateWithLifecycle()
     val isPiperDownloaded by viewModel.isPiperDownloaded.collectAsStateWithLifecycle()
     val modelStatesMap by viewModel.modelStatesMap.collectAsStateWithLifecycle()
-    val piperModelState = modelStatesMap[ModelDownloadManager.PIPER_ES]
-        ?: modelStatesMap[ModelDownloadManager.PIPER_EN]
+    val piperModelState = modelStatesMap[piperModelId]
     val piperState = piperModelState?.status
     val uiLanguage by viewModel.uiLanguage.collectAsStateWithLifecycle()
     val statusLabel by viewModel.statusLabel.collectAsStateWithLifecycle()
+    val errorMessage by viewModel.errorMessage.collectAsStateWithLifecycle()
 
+    val isSpeaking by viewModel.isSpeaking.collectAsStateWithLifecycle()
     val isPiperGenerating by viewModel.isPiperGenerating.collectAsStateWithLifecycle()
     val isPiperPlaying by viewModel.isPiperPlaying.collectAsStateWithLifecycle()
     val lastPiperFile by viewModel.lastGeneratedPiperFile.collectAsStateWithLifecycle()
+    val isActiveSpeech = isSpeaking || isPiperGenerating || isPiperPlaying
 
     OnResumeEffect {
         viewModel.refreshModelStates()
@@ -87,6 +98,44 @@ fun TtsScreen(
                 text = RobinTranslations.get("desc_tts", uiLanguage),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            if (errorMessage != null) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = errorMessage.orEmpty(),
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            VoiceLanguageSelector(
+                selectedLanguage = currentLanguage,
+                uiLanguage = uiLanguage,
+                enabled = !isActiveSpeech,
+                onLanguageSelected = { viewModel.setAudioLanguage(it) }
             )
 
             Spacer(modifier = Modifier.height(16.dp))
@@ -128,7 +177,7 @@ fun TtsScreen(
                             modifier = Modifier.weight(1f)
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text("Piper TTS (Neural)", style = TextStyleWithSafeSize())
+                                Text("Piper TTS ($voiceLangTag)", style = TextStyleWithSafeSize())
                                 if (!isPiperDownloaded) {
                                     val subLabel = when (piperState) {
                                         DownloadStatus.WAITING_FOR_WIFI,
@@ -161,7 +210,7 @@ fun TtsScreen(
                             Icon(imageVector = Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(24.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    if (uiLanguage == "en") "Piper model missing" else "Falta modelo de Piper",
+                                    if (uiLanguage == "en") "Piper model missing ($voiceLangTag)" else "Falta modelo de Piper ($voiceLangTag)",
                                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
                                 )
                                 Text(
@@ -170,7 +219,7 @@ fun TtsScreen(
                                         DownloadStatus.RETRYING,
                                         DownloadStatus.DOWNLOADING,
                                         DownloadStatus.INSTALLING -> ModelDownloadManager.formatDownloadProgressLabel(piperModelState, uiLanguage)
-                                        else -> if (uiLanguage == "en") "Download the neural voice to use Piper offline." else "Descarga la voz neuronal para usar Piper sin conexión."
+                                        else -> if (uiLanguage == "en") "Download the $voiceLangTag neural voice to use Piper offline." else "Descarga la voz neuronal $voiceLangTag para usar Piper sin conexión."
                                     },
                                     style = MaterialTheme.typography.bodySmall
                                 )
@@ -180,10 +229,13 @@ fun TtsScreen(
                                 DownloadStatus.RETRYING,
                                 DownloadStatus.DOWNLOADING,
                                 DownloadStatus.INSTALLING -> ModelDownloadManager.formatDownloadProgressLabel(piperModelState, uiLanguage)
-                                else -> if (uiLanguage == "en") "Download" else "Descargar"
+                                else -> if (uiLanguage == "en") "Download Piper ($voiceLangTag)" else "Descargar Piper ($voiceLangTag)"
                             }
                             val runAfterNotifPermission = rememberRunAfterOptionalNotificationPermission()
-                            Button(onClick = { runAfterNotifPermission { viewModel.downloadPiperModel("piper_es") } }) {
+                            Button(
+                                onClick = { runAfterNotifPermission { viewModel.downloadPiperModel(piperModelId) } },
+                                modifier = Modifier.testTag("download_piper_button")
+                            ) {
                                 Text(btnLabel, fontSize = 10.sp)
                             }
                         }
@@ -278,7 +330,7 @@ fun TtsScreen(
                     modifier = Modifier.weight(1f).height(54.dp),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Icon(imageVector = if (isPiperPlaying) Icons.Filled.Stop else Icons.Filled.VolumeUp, contentDescription = null)
+                    Icon(imageVector = Icons.Filled.VolumeUp, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         if (isPiperGenerating) {
@@ -287,6 +339,24 @@ fun TtsScreen(
                             RobinTranslations.get("speak_btn", uiLanguage)
                         }
                     )
+                }
+
+                if (isActiveSpeech) {
+                    Button(
+                        onClick = { viewModel.stopSpeaking() },
+                        modifier = Modifier
+                            .height(54.dp)
+                            .testTag("tts_stop_button"),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(imageVector = Icons.Filled.Stop, contentDescription = null)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(if (uiLanguage == "en") "Stop" else "Detener")
+                    }
                 }
 
                 if (currentTtsEngine == "piper" && lastPiperFile != null && lastPiperFile!!.exists()) {

@@ -69,8 +69,10 @@ object AudioDecoder {
         sourceFile: File,
         outputFile: File,
         onProgress: (Float) -> Unit = {},
-        isCancelled: () -> Boolean = { false }
+        isCancelled: () -> Boolean = { false },
+        uiLanguage: String = "es"
     ): DecodedAudioInfo = withContext(Dispatchers.IO) {
+        val isEn = uiLanguage.equals("en", ignoreCase = true)
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
 
@@ -79,10 +81,14 @@ object AudioDecoder {
 
             val trackIndex = selectAudioTrack(extractor)
             if (trackIndex < 0) {
-                val containerFormat = detectContainerFormat(sourceFile)
+                val containerFormat = detectContainerFormat(sourceFile, uiLanguage)
                 throw UnsupportedAudioFormatException(
                     detectedFormat = containerFormat,
-                    message = "No se encontró pista de audio válida en el archivo (Formato detectado: $containerFormat)."
+                    message = if (isEn) {
+                        "No valid audio track found in file (Detected format: $containerFormat)."
+                    } else {
+                        "No se encontró pista de audio válida en el archivo (Formato detectado: $containerFormat)."
+                    }
                 )
             }
 
@@ -102,7 +108,11 @@ object AudioDecoder {
             } catch (e: Exception) {
                 throw UnsupportedAudioFormatException(
                     detectedFormat = mimeType,
-                    message = "Códec de audio no soportado en este dispositivo para el formato detectado: $mimeType"
+                    message = if (isEn) {
+                        "Audio codec not supported on this device for format: $mimeType"
+                    } else {
+                        "Códec de audio no soportado en este dispositivo para el formato detectado: $mimeType"
+                    }
                 )
             }
 
@@ -130,7 +140,10 @@ object AudioDecoder {
                 while (!outputEof) {
                     coroutineContext.ensureActive()
                     if (isCancelled()) {
-                        throw CancellationException("Decodificación de audio cancelada por el usuario.")
+                        throw CancellationException(
+                            if (isEn) "Audio decoding cancelled by user."
+                            else "Decodificación de audio cancelada por el usuario."
+                        )
                     }
 
                     // 1. Feed input to decoder
@@ -321,18 +334,19 @@ object AudioDecoder {
         return -1
     }
 
-    private fun detectContainerFormat(file: File): String {
+    private fun detectContainerFormat(file: File, uiLanguage: String = "es"): String {
+        val isEn = uiLanguage.equals("en", ignoreCase = true)
         val ext = file.extension.lowercase()
         return when (ext) {
-            "mp4", "m4v" -> "Video MP4 (sin pista de audio)"
-            "m4a", "aac" -> "Audio AAC/M4A"
-            "mp3" -> "Audio MP3"
-            "ogg", "opus" -> "Audio OGG/Opus"
-            "wav" -> "Audio WAV"
-            "webm", "mkv" -> "Contenedor WebM/Matroska"
-            "3gp", "3gpp" -> "Contenedor 3GP"
-            "flac" -> "Audio FLAC"
-            else -> "Formato $ext no soportado"
+            "mp4", "m4v" -> if (isEn) "MP4 Video (no audio track)" else "Video MP4 (sin pista de audio)"
+            "m4a", "aac" -> if (isEn) "AAC/M4A Audio" else "Audio AAC/M4A"
+            "mp3" -> if (isEn) "MP3 Audio" else "Audio MP3"
+            "ogg", "opus" -> if (isEn) "OGG/Opus Audio" else "Audio OGG/Opus"
+            "wav" -> if (isEn) "WAV Audio" else "Audio WAV"
+            "webm", "mkv" -> if (isEn) "WebM/Matroska Container" else "Contenedor WebM/Matroska"
+            "3gp", "3gpp" -> if (isEn) "3GP Container" else "Contenedor 3GP"
+            "flac" -> if (isEn) "FLAC Audio" else "Audio FLAC"
+            else -> if (isEn) "Unsupported format: $ext" else "Formato $ext no soportado"
         }
     }
 

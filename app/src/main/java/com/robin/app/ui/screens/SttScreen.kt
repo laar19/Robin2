@@ -46,6 +46,7 @@ import com.robin.app.ui.components.EngineListItem
 import com.robin.app.ui.components.OnResumeEffect
 import com.robin.app.ui.components.RobinHeaderSection
 import com.robin.app.ui.components.TextStyleWithSafeSize
+import com.robin.app.ui.components.VoiceLanguageSelector
 import com.robin.app.ui.components.rememberRunAfterOptionalNotificationPermission
 import com.robin.app.ui.components.verticalScrollAndCompactLayout
 import com.robin.app.viewmodel.SttViewModel
@@ -206,6 +207,13 @@ fun SttScreen(
                 .verticalScrollAndCompactLayout(),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            val isFileTranscribing by viewModel.isFileTranscribing.collectAsStateWithLifecycle()
+            val voiceLangTag = currentLanguage.uppercase()
+            val isVoiceLanguageEnabled = !isListening && !isFileTranscribing &&
+                sttStatus != SttStatus.PROCESSING &&
+                sttStatus != SttStatus.TRANSCRIBING &&
+                sttStatus != SttStatus.DECODING
+
             // Native Engines Status Card
             val hasAnyLocalModel = isVoskDownloaded || isWhisperDownloaded || isPiperDownloaded
             Card(
@@ -248,11 +256,11 @@ fun SttScreen(
 
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            EngineListItem(name = "Vosk STT", downloaded = isVoskDownloaded, uiLanguage = uiLanguage, modifier = Modifier.weight(1f))
+                            EngineListItem(name = "Vosk STT ($voiceLangTag)", downloaded = isVoskDownloaded, uiLanguage = uiLanguage, modifier = Modifier.weight(1f))
                             EngineListItem(name = "Whisper Tiny", downloaded = isWhisperDownloaded, uiLanguage = uiLanguage, modifier = Modifier.weight(1f))
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            EngineListItem(name = "Piper TTS", downloaded = isPiperDownloaded, uiLanguage = uiLanguage, modifier = Modifier.weight(1f))
+                            EngineListItem(name = "Piper TTS ($voiceLangTag)", downloaded = isPiperDownloaded, uiLanguage = uiLanguage, modifier = Modifier.weight(1f))
                             EngineListItem(name = "Android STT", downloaded = true, uiLanguage = uiLanguage, modifier = Modifier.weight(1f))
                         }
                     }
@@ -302,7 +310,7 @@ fun SttScreen(
                                     contentColor = if (currentEngine == "vosk") MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             ) {
-                                Text("Vosk STT (Offline)", style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold))
+                                Text("Vosk STT ($voiceLangTag)", style = TextStyleWithSafeSize().copy(fontSize = 11.sp, fontWeight = FontWeight.Bold))
                             }
                         } else {
                             val voskBtnLabel = when (voskState) {
@@ -310,7 +318,7 @@ fun SttScreen(
                                 DownloadStatus.RETRYING,
                                 DownloadStatus.DOWNLOADING,
                                 DownloadStatus.INSTALLING -> ModelDownloadManager.formatDownloadProgressLabel(voskModelState, uiLanguage)
-                                else -> if (uiLanguage == "en") "Download Vosk ($currentLanguage)" else "Descargar Vosk ($currentLanguage)"
+                                else -> if (uiLanguage == "en") "Download Vosk ($voiceLangTag)" else "Descargar Vosk ($voiceLangTag)"
                             }
                             val runAfterNotifPermission = rememberRunAfterOptionalNotificationPermission()
                             FilledTonalButton(
@@ -391,6 +399,13 @@ fun SttScreen(
                     }
                 }
             }
+
+            VoiceLanguageSelector(
+                selectedLanguage = currentLanguage,
+                uiLanguage = uiLanguage,
+                enabled = isVoiceLanguageEnabled,
+                onLanguageSelected = { viewModel.setAudioLanguage(it) }
+            )
 
             // Big Record Button
             Box(
@@ -479,7 +494,6 @@ fun SttScreen(
                 }
             }
 
-            val isFileTranscribing by viewModel.isFileTranscribing.collectAsStateWithLifecycle()
             val fileEngine = remember(currentEngine, currentLanguage, isWhisperDownloaded, isVoskDownloaded) {
                 viewModel.getFileTranscriptionEngine()
             }

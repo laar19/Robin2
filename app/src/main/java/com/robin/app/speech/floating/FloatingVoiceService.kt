@@ -45,10 +45,16 @@ import com.robin.app.data.TranscriptionRepository
 import com.robin.app.speech.OnDeviceSpeechRecognizerHelper
 import com.robin.app.speech.accessibility.VoiceAccessibilityService
 import com.robin.app.speech.tile.QuickTileVoiceService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
 
@@ -178,9 +184,22 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
     private lateinit var liveText: TextView
     private lateinit var statusText: TextView
 
-    internal var serviceScope: CoroutineScope = CoroutineScope(Dispatchers.IO)
+    internal var serviceScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    internal var historyScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    internal var mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate
     internal var settingsRepoOverride: SettingsRepository? = null
     internal var transcriptionRepoOverride: TranscriptionRepository? = null
+    internal var startListeningOverride: ((String) -> Unit)? = null
+
+    @Volatile
+    private var cachedAudioLanguage: String = "es"
+    @Volatile
+    private var isServiceDestroyed: Boolean = false
+    private var hasVisibleError: Boolean = false
+    private var hasCompletedResult: Boolean = false
+    private var startListeningJob: Job? = null
+    @Volatile
+    private var listeningSessionId: Long = 0L
 
     internal fun getStatusTextForTest(): String =
         if (::statusText.isInitialized) statusText.text.toString() else ""
@@ -190,6 +209,34 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
 
     internal fun setUiLanguageForTest(lang: String) {
         cachedUiLanguage = lang
+        speechHelper?.uiLanguage = lang
+        applyUiLanguageToViews()
+    }
+
+    private fun isEnUi(): Boolean = cachedUiLanguage.equals("en", ignoreCase = true)
+
+    private fun cancelPendingStartListening() {
+        listeningSessionId++
+        startListeningJob?.cancel()
+        startListeningJob = null
+    }
+
+    private fun applyUiLanguageToViews() {
+        val en = isEnUi()
+        if (!isListening && !hasVisibleError && !hasCompletedResult) {
+            if (::statusText.isInitialized) {
+                statusText.text = if (en) "Listening..." else "Escuchando..."
+            }
+            if (::liveText.isInitialized) {
+                liveText.text = if (en) "Speak now to dictate..." else "Habla ahora para dictar..."
+            }
+        }
+        if (isServiceRunning) {
+            try {
+                updateForegroundNotification()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun refreshUiLanguageAsync() {
@@ -198,7 +245,16 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
                 val settingsRepo = settingsRepoOverride
                     ?: (application as? RobinApplication)?.container?.settingsRepository
                     ?: return@launch
-                cachedUiLanguage = settingsRepo.userSettingsFlow.first().uiLanguage
+                val settings = settingsRepo.userSettingsFlow.first()
+                withContext(mainDispatcher) {
+                    if (isServiceDestroyed) return@withContext
+                    cachedUiLanguage = settings.uiLanguage
+                    cachedAudioLanguage = com.robin.app.data.normalizeAudioLanguage(settings.audioLanguage)
+                    speechHelper?.uiLanguage = settings.uiLanguage
+                    applyUiLanguageToViews()
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 // Keep previous cached language
             }
@@ -260,14 +316,18 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
         return START_STICKY
     }
 
-    private fun startForegroundNotification() {
+    private fun buildForegroundNotification(): Notification {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Robin Widget Flotante",
+                if (isEnUi()) "Robin Floating Widget" else "Robin Widget Flotante",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Muestra la burbuja flotante de dictado por voz"
+                description = if (isEnUi()) {
+                    "Shows the floating voice dictation bubble"
+                } else {
+                    "Muestra la burbuja flotante de dictado por voz"
+                }
                 setShowBadge(false)
             }
             val manager = getSystemService(NotificationManager::class.java)
@@ -288,14 +348,23 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Burbuja de Dictado Activa")
-            .setContentText("Toca la burbuja en pantalla para transcribir")
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(if (isEnUi()) "Dictation Bubble Active" else "Burbuja de Dictado Activa")
+            .setContentText(if (isEnUi()) "Tap the bubble on screen to transcribe" else "Toca la burbuja en pantalla para transcribir")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pOpenIntent)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cerrar", pStopIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, if (isEnUi()) "Close" else "Cerrar", pStopIntent)
             .setOngoing(true)
             .build()
+    }
+
+    private fun updateForegroundNotification() {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        manager.notify(NOTIFICATION_ID, buildForegroundNotification())
+    }
+
+    private fun startForegroundNotification() {
+        val notification = buildForegroundNotification()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
@@ -356,7 +425,7 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
         }
 
         statusText = TextView(this).apply {
-            text = "Escuchando..."
+            text = if (isEnUi()) "Listening..." else "Escuchando..."
             setTextColor(Color.parseColor("#60A5FA"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -368,6 +437,7 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
             background = null
             layoutParams = LinearLayout.LayoutParams(dpToPx(24), dpToPx(24))
             setOnClickListener {
+                cancelPendingStartListening()
                 if (isListening) {
                     speechHelper?.stopListening()
                     updateBubbleState(false)
@@ -381,7 +451,7 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
         cardLayout.addView(cardHeader)
 
         liveText = TextView(this).apply {
-            text = "Habla ahora para dictar..."
+            text = if (isEnUi()) "Speak now to dictate..." else "Habla ahora para dictar..."
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             maxLines = 4
@@ -454,19 +524,57 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
 
     internal fun onBubbleClicked() {
         if (isListening) {
+            cancelPendingStartListening()
             speechHelper?.stopListening()
             updateBubbleState(false)
         } else {
+            cancelPendingStartListening()
+            val mySessionId = listeningSessionId
+            hasVisibleError = false
+            hasCompletedResult = false
             isSensitiveSession = VoiceAccessibilityService.isFocusedNodePassword()
-            refreshUiLanguageAsync()
             speechStartTime = System.currentTimeMillis()
             updateBubbleState(true)
             if (::cardLayout.isInitialized) cardLayout.visibility = View.VISIBLE
             if (::liveText.isInitialized) {
-                liveText.text = if (isSensitiveSession) SENSITIVE_PREVIEW_MASK else "Escuchando..."
+                liveText.text = if (isSensitiveSession) {
+                    SENSITIVE_PREVIEW_MASK
+                } else {
+                    if (isEnUi()) "Listening..." else "Escuchando..."
+                }
             }
-            if (::statusText.isInitialized) statusText.text = "Micrófono activo"
-            speechHelper?.startListening()
+            if (::statusText.isInitialized) {
+                statusText.text = if (isEnUi()) "Microphone active" else "Micrófono activo"
+            }
+            startListeningJob = serviceScope.launch {
+                val settingsRepo = settingsRepoOverride
+                    ?: (application as? RobinApplication)?.container?.settingsRepository
+                val settings = try {
+                    settingsRepo?.userSettingsFlow?.first()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                withContext(mainDispatcher) {
+                    if (isServiceDestroyed || mySessionId != listeningSessionId || !isListening) {
+                        return@withContext
+                    }
+                    if (settings != null) {
+                        cachedUiLanguage = settings.uiLanguage
+                        cachedAudioLanguage = com.robin.app.data.normalizeAudioLanguage(settings.audioLanguage)
+                        speechHelper?.uiLanguage = settings.uiLanguage
+                        applyUiLanguageToViews()
+                    }
+                    val bcp47 = com.robin.app.data.audioLanguageToBcp47(cachedAudioLanguage)
+                    val override = startListeningOverride
+                    if (override != null) {
+                        override(bcp47)
+                    } else {
+                        speechHelper?.startListening(bcp47)
+                    }
+                }
+            }
         }
     }
 
@@ -485,14 +593,14 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
     // OnDeviceSpeechRecognizerHelper.Listener
     override fun onReadyForSpeech() {
         if (::statusText.isInitialized) {
-            statusText.text = "Listo para escuchar"
+            statusText.text = if (isEnUi()) "Ready to listen" else "Listo para escuchar"
             statusText.setTextColor(Color.parseColor("#4ADE80"))
         }
     }
 
     override fun onBeginningOfSpeech() {
         if (::statusText.isInitialized) {
-            statusText.text = "Grabando audio..."
+            statusText.text = if (isEnUi()) "Recording audio..." else "Grabando audio..."
         }
     }
 
@@ -513,16 +621,18 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
         val startedSensitive = isSensitiveSession
         isSensitiveSession = false
         if (finalText.isNotBlank()) {
+            hasCompletedResult = true
             val isPassword = startedSensitive || VoiceAccessibilityService.isFocusedNodePassword()
             if (::liveText.isInitialized) {
                 liveText.text = if (isPassword) SENSITIVE_PREVIEW_MASK else finalText
             }
             if (::statusText.isInitialized) {
                 if (isPassword) {
+                    hasVisibleError = true
                     statusText.text = passwordBlockedMessage(cachedUiLanguage)
                     statusText.setTextColor(Color.parseColor("#F59E0B"))
                 } else {
-                    statusText.text = "¡Transcripción completada!"
+                    statusText.text = if (isEnUi()) "Transcription completed!" else "¡Transcripción completada!"
                     statusText.setTextColor(Color.parseColor("#4ADE80"))
                 }
             }
@@ -532,6 +642,7 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
 
     override fun onError(errorCode: Int, errorMsg: String, fallbackText: String) {
         updateBubbleState(false)
+        hasVisibleError = true
         val startedSensitive = isSensitiveSession
         isSensitiveSession = false
         if (::statusText.isInitialized) {
@@ -549,7 +660,9 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
     }
 
     override fun onEndOfSpeech() {
-        if (::statusText.isInitialized) statusText.text = "Procesando..."
+        if (::statusText.isInitialized) {
+            statusText.text = if (isEnUi()) "Processing..." else "Procesando..."
+        }
     }
 
     internal fun handleCompletedTranscription(
@@ -574,14 +687,15 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
         // 1. Copy text to system clipboard (marked sensitive on Android 13+)
         try {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clip = ClipData.newPlainText("Robin Dictado", trimmed)
+            val clipLabel = if (isEnUi()) "Robin Dictation" else "Robin Dictado"
+            val clip = ClipData.newPlainText(clipLabel, trimmed)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 clip.description.extras = PersistableBundle().apply {
                     putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
                 }
             }
             clipboard.setPrimaryClip(clip)
-            Toast.makeText(this, "Copiado", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, if (isEnUi()) "Copied" else "Copiado", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             Log.e(TAG, "Error copying to clipboard", e)
         }
@@ -589,12 +703,17 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
         // 2. Direct injection via AccessibilityService if active
         val injected = VoiceAccessibilityService.injectTextIntoFocusedView(trimmed)
         if (injected) {
-            Toast.makeText(this, "✓ Inyectado en campo activo", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                if (isEnUi()) "✓ Inserted into active field" else "✓ Inyectado en campo activo",
+                Toast.LENGTH_SHORT
+            ).show()
         }
 
-        // 3. Persist to Room Database reading live DataStore preference (fail closed)
+        // 3. Persist to Room Database reading live DataStore preference (fail closed).
+        // Uses historyScope so destroying the widget does not abort saving an already-finished dictation.
         val durationSecs = ((System.currentTimeMillis() - speechStartTime) / 1000).coerceAtLeast(1)
-        serviceScope.launch {
+        historyScope.launch {
             val allowHistory = try {
                 val settingsRepo = settingsRepoOverride
                     ?: (application as? RobinApplication)?.container?.settingsRepository
@@ -603,6 +722,8 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
                 } else {
                     settingsRepo.userSettingsFlow.first().saveImeFloatingHistory
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Unable to read saveImeFloatingHistory setting; skipping save")
                 false
@@ -628,6 +749,8 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
                     )
                 )
                 Log.d(TAG, "Saved floating transcription to Room DB via container")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Error saving floating transcription to DB", e)
             }
@@ -635,6 +758,9 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
     }
 
     override fun onDestroy() {
+        isServiceDestroyed = true
+        cancelPendingStartListening()
+        serviceScope.cancel()
         super.onDestroy()
         isServiceRunning = false
         QuickTileVoiceService.requestRefresh(this)

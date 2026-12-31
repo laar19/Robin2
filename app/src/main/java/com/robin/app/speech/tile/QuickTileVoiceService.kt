@@ -11,8 +11,17 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.widget.Toast
 import com.robin.app.MainActivity
+import com.robin.app.RobinApplication
 import com.robin.app.speech.floating.FloatingVoiceService
 import com.robin.app.ui.navigation.Screen
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 /**
@@ -38,9 +47,32 @@ class QuickTileVoiceService : TileService() {
 
     internal var overlayPermissionOverride: (() -> Boolean)? = null
     internal var launchIntentOverride: ((Intent) -> Unit)? = null
+    internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    internal var mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate
+    private val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private fun uiLang(): String =
+    @Volatile
+    private var cachedUiLanguage: String =
         if (Locale.getDefault().language == "en") "en" else "es"
+
+    private fun uiLang(): String = cachedUiLanguage
+
+    private fun refreshUiLanguageAsync() {
+        val repo = (application as? RobinApplication)?.container?.settingsRepository ?: return
+        tileScope.launch(ioDispatcher) {
+            val loaded = try {
+                repo.userSettingsFlow.first().uiLanguage
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@launch
+            }
+            withContext(mainDispatcher) {
+                cachedUiLanguage = loaded
+                updateTileState()
+            }
+        }
+    }
 
     private fun canDrawOverlaysCompat(): Boolean =
         overlayPermissionOverride?.invoke() ?: Settings.canDrawOverlays(this)
@@ -48,6 +80,12 @@ class QuickTileVoiceService : TileService() {
     override fun onStartListening() {
         super.onStartListening()
         updateTileState()
+        refreshUiLanguageAsync()
+    }
+
+    override fun onDestroy() {
+        tileScope.cancel()
+        super.onDestroy()
     }
 
     override fun onClick() {
@@ -136,29 +174,34 @@ class QuickTileVoiceService : TileService() {
 
     private fun updateTileState() {
         val tile = qsTile ?: return
+        val isEn = uiLang().equals("en", ignoreCase = true)
         if (FloatingVoiceService.isServiceRunning) {
             tile.state = Tile.STATE_ACTIVE
-            tile.label = "Dictado Robin"
-            tile.contentDescription = "Dictado por voz activo"
+            tile.label = if (isEn) "Robin Dictation" else "Dictado Robin"
+            tile.contentDescription = if (isEn) "Voice dictation active" else "Dictado por voz activo"
         } else {
             tile.state = Tile.STATE_INACTIVE
-            tile.label = "Dictado Robin"
-            tile.contentDescription = "Dictado por voz inactivo"
+            tile.label = if (isEn) "Robin Dictation" else "Dictado Robin"
+            tile.contentDescription = if (isEn) "Voice dictation inactive" else "Dictado por voz inactivo"
         }
         tile.updateTile()
     }
 
     private fun setTileActive() {
         val tile = qsTile ?: return
+        val isEn = uiLang().equals("en", ignoreCase = true)
         tile.state = Tile.STATE_ACTIVE
-        tile.label = "Dictado Robin"
+        tile.label = if (isEn) "Robin Dictation" else "Dictado Robin"
+        tile.contentDescription = if (isEn) "Voice dictation active" else "Dictado por voz activo"
         tile.updateTile()
     }
 
     private fun setTileInactive() {
         val tile = qsTile ?: return
+        val isEn = uiLang().equals("en", ignoreCase = true)
         tile.state = Tile.STATE_INACTIVE
-        tile.label = "Dictado Robin"
+        tile.label = if (isEn) "Robin Dictation" else "Dictado Robin"
+        tile.contentDescription = if (isEn) "Voice dictation inactive" else "Dictado por voz inactivo"
         tile.updateTile()
     }
 

@@ -21,9 +21,10 @@ class AndroidSttEngine(
     private val postStopTimeoutMs: Long = 5000L
 ) : SttEngine {
 
+    internal var uiLanguage: String = "es"
     override val id: String = "android_stt"
     override val displayName: String
-        get() = if (speechPort.isOnDevice) "Android STT (Offline)" else "Android STT (red de Google)"
+        get() = if (speechPort.isOnDevice) "Android STT (Offline)" else "Android STT (Google)"
 
     override fun supportsStreaming(): Boolean = true
     override fun supportsFileTranscription(): Boolean = false
@@ -126,7 +127,12 @@ class AndroidSttEngine(
     }
 
     override suspend fun transcribe(file: File, lang: String): Result<String> {
-        return Result.failure(UnsupportedOperationException("Android STT no soporta transcripción por lotes de archivos de audio."))
+        val msg = if (uiLanguage.equals("en", ignoreCase = true)) {
+            "Android STT does not support batch audio file transcription."
+        } else {
+            "Android STT no soporta transcripción por lotes de archivos de audio."
+        }
+        return Result.failure(UnsupportedOperationException(msg))
     }
 
     override fun release() {

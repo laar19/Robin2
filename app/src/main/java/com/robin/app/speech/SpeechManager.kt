@@ -52,7 +52,11 @@ class SpeechManager(private val context: Context) :
     }
 
     override fun startListening(languageCode: String) {
-        speechHelper.startListening(languageCode)
+        speechHelper.startListening(com.robin.app.data.audioLanguageToBcp47(languageCode))
+    }
+
+    fun setUiLanguage(lang: String) {
+        speechHelper.uiLanguage = lang
     }
 
     override fun stopListening() {

@@ -11,8 +11,10 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.widget.Toast
 import com.robin.app.MainActivity
+import com.robin.app.RobinApplication
 import com.robin.app.speech.floating.FloatingVoiceService
 import com.robin.app.ui.navigation.Screen
+import kotlinx.coroutines.flow.first
 import java.util.Locale
 
 /**
@@ -39,8 +41,19 @@ class QuickTileVoiceService : TileService() {
     internal var overlayPermissionOverride: (() -> Boolean)? = null
     internal var launchIntentOverride: ((Intent) -> Unit)? = null
 
-    private fun uiLang(): String =
-        if (Locale.getDefault().language == "en") "en" else "es"
+    private fun uiLang(): String {
+        val repo = (application as? RobinApplication)?.container?.settingsRepository
+        if (repo != null) {
+            return try {
+                kotlinx.coroutines.runBlocking {
+                    repo.userSettingsFlow.first().uiLanguage
+                }
+            } catch (_: Exception) {
+                if (Locale.getDefault().language == "en") "en" else "es"
+            }
+        }
+        return if (Locale.getDefault().language == "en") "en" else "es"
+    }
 
     private fun canDrawOverlaysCompat(): Boolean =
         overlayPermissionOverride?.invoke() ?: Settings.canDrawOverlays(this)
@@ -136,29 +149,34 @@ class QuickTileVoiceService : TileService() {
 
     private fun updateTileState() {
         val tile = qsTile ?: return
+        val isEn = uiLang().equals("en", ignoreCase = true)
         if (FloatingVoiceService.isServiceRunning) {
             tile.state = Tile.STATE_ACTIVE
-            tile.label = "Dictado Robin"
-            tile.contentDescription = "Dictado por voz activo"
+            tile.label = if (isEn) "Robin Dictation" else "Dictado Robin"
+            tile.contentDescription = if (isEn) "Voice dictation active" else "Dictado por voz activo"
         } else {
             tile.state = Tile.STATE_INACTIVE
-            tile.label = "Dictado Robin"
-            tile.contentDescription = "Dictado por voz inactivo"
+            tile.label = if (isEn) "Robin Dictation" else "Dictado Robin"
+            tile.contentDescription = if (isEn) "Voice dictation inactive" else "Dictado por voz inactivo"
         }
         tile.updateTile()
     }
 
     private fun setTileActive() {
         val tile = qsTile ?: return
+        val isEn = uiLang().equals("en", ignoreCase = true)
         tile.state = Tile.STATE_ACTIVE
-        tile.label = "Dictado Robin"
+        tile.label = if (isEn) "Robin Dictation" else "Dictado Robin"
+        tile.contentDescription = if (isEn) "Voice dictation active" else "Dictado por voz activo"
         tile.updateTile()
     }
 
     private fun setTileInactive() {
         val tile = qsTile ?: return
+        val isEn = uiLang().equals("en", ignoreCase = true)
         tile.state = Tile.STATE_INACTIVE
-        tile.label = "Dictado Robin"
+        tile.label = if (isEn) "Robin Dictation" else "Dictado Robin"
+        tile.contentDescription = if (isEn) "Voice dictation inactive" else "Dictado por voz inactivo"
         tile.updateTile()
     }
 

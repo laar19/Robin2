@@ -128,7 +128,7 @@ class PiperEngine(
     }
 
     fun getModelIdForLanguage(language: String): String {
-        return when (language.lowercase()) {
+        return when (com.robin.app.data.normalizeAudioLanguage(language)) {
             "en" -> ModelDownloadManager.PIPER_EN
             else -> ModelDownloadManager.PIPER_ES
         }
@@ -310,7 +310,12 @@ class PiperEngine(
 
             val player = audioPlayerOverride
             if (player != null) {
-                player(samples, sampleRate)
+                _isPlaying.value = true
+                try {
+                    player(samples, sampleRate)
+                } finally {
+                    _isPlaying.value = false
+                }
             } else {
                 playFloatSamples(samples, sampleRate)
             }

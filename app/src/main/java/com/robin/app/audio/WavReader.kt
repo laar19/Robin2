@@ -30,9 +30,13 @@ object WavReader {
     private const val FORMAT_IEEE_FLOAT = 3
     private const val FORMAT_EXTENSIBLE = 0xFFFE
 
-    fun parseWavHeader(file: File): WavHeader {
+    fun parseWavHeader(file: File, uiLanguage: String = "es"): WavHeader {
+        val isEn = uiLanguage.equals("en", ignoreCase = true)
         if (!file.exists() || !file.isFile || file.length() < 12L) {
-            throw IllegalArgumentException("Archivo WAV inexistente o demasiado corto: ${file.name}")
+            throw IllegalArgumentException(
+                if (isEn) "WAV file does not exist or is too short: ${file.name}"
+                else "Archivo WAV inexistente o demasiado corto: ${file.name}"
+            )
         }
 
         val fileLength = file.length()
@@ -43,7 +47,10 @@ object WavReader {
             val riffTag = String(riffHeader, 0, 4, Charsets.US_ASCII)
             val waveTag = String(riffHeader, 8, 4, Charsets.US_ASCII)
             if (riffTag != "RIFF" || waveTag != "WAVE") {
-                throw IllegalArgumentException("Cabecera WAV inválida (esperado RIFF/WAVE): ${file.name}")
+                throw IllegalArgumentException(
+                    if (isEn) "Invalid WAV header (expected RIFF/WAVE): ${file.name}"
+                    else "Cabecera WAV inválida (esperado RIFF/WAVE): ${file.name}"
+                )
             }
 
             var foundFmt = false
@@ -82,7 +89,10 @@ object WavReader {
                 when (chunkId) {
                     "fmt " -> {
                         if (actualChunkSize < 16L) {
-                            throw IllegalArgumentException("Chunk 'fmt ' truncado en WAV: ${file.name}")
+                            throw IllegalArgumentException(
+                                if (isEn) "Truncated 'fmt ' chunk in WAV: ${file.name}"
+                                else "Chunk 'fmt ' truncado en WAV: ${file.name}"
+                            )
                         }
                         val fmtBytes = ByteArray(actualChunkSize.coerceAtMost(40L).toInt())
                         raf.readFully(fmtBytes)
@@ -115,18 +125,30 @@ object WavReader {
             }
 
             if (!foundFmt) {
-                throw IllegalArgumentException("WAV sin chunk 'fmt ': ${file.name}")
+                throw IllegalArgumentException(
+                    if (isEn) "WAV missing 'fmt ' chunk: ${file.name}"
+                    else "WAV sin chunk 'fmt ': ${file.name}"
+                )
             }
             if (!foundData || dataOffset < 0L) {
-                throw IllegalArgumentException("WAV sin chunk 'data': ${file.name}")
+                throw IllegalArgumentException(
+                    if (isEn) "WAV missing 'data' chunk: ${file.name}"
+                    else "WAV sin chunk 'data': ${file.name}"
+                )
             }
             if (numChannels <= 0 || sampleRate <= 0) {
-                throw IllegalArgumentException("Parámetros WAV inválidos (canales=$numChannels, sampleRate=$sampleRate)")
+                throw IllegalArgumentException(
+                    if (isEn) "Invalid WAV parameters (channels=$numChannels, sampleRate=$sampleRate)"
+                    else "Parámetros WAV inválidos (canales=$numChannels, sampleRate=$sampleRate)"
+                )
             }
             val validPcm = audioFormat == FORMAT_PCM && (bitsPerSample == 8 || bitsPerSample == 16 || bitsPerSample == 24 || bitsPerSample == 32)
             val validFloat = audioFormat == FORMAT_IEEE_FLOAT && bitsPerSample == 32
             if (!validPcm && !validFloat) {
-                throw IllegalArgumentException("Formato WAV no soportado (format=$audioFormat, bits=$bitsPerSample)")
+                throw IllegalArgumentException(
+                    if (isEn) "Unsupported WAV format (format=$audioFormat, bits=$bitsPerSample)"
+                    else "Formato WAV no soportado (format=$audioFormat, bits=$bitsPerSample)"
+                )
             }
 
             return WavHeader(
@@ -144,11 +166,15 @@ object WavReader {
      * Reads all samples from a small WAV file into a normalized mono FloatArray (-1..1).
      * Do NOT use for very long files; use [openFloatSampleStream] instead.
      */
-    fun readWavSamples(file: File): Pair<FloatArray, Int> {
-        openFloatSampleStream(file).use { stream ->
+    fun readWavSamples(file: File, uiLanguage: String = "es"): Pair<FloatArray, Int> {
+        val isEn = uiLanguage.equals("en", ignoreCase = true)
+        openFloatSampleStream(file, uiLanguage).use { stream ->
             val totalFrames = stream.header.totalFrames
             if (totalFrames > Int.MAX_VALUE) {
-                throw IllegalArgumentException("Archivo WAV demasiado grande para cargarlo completo en memoria")
+                throw IllegalArgumentException(
+                    if (isEn) "WAV file is too large to load completely into memory"
+                    else "Archivo WAV demasiado grande para cargarlo completo en memoria"
+                )
             }
             val out = FloatArray(totalFrames.toInt())
             var offset = 0
@@ -162,13 +188,13 @@ object WavReader {
         }
     }
 
-    fun openFloatSampleStream(file: File): WavFloatSampleStream {
-        val header = parseWavHeader(file)
+    fun openFloatSampleStream(file: File, uiLanguage: String = "es"): WavFloatSampleStream {
+        val header = parseWavHeader(file, uiLanguage)
         return WavFloatSampleStream(file, header)
     }
 
-    fun openDataByteStream(file: File): WavDataByteStream {
-        val header = parseWavHeader(file)
+    fun openDataByteStream(file: File, uiLanguage: String = "es"): WavDataByteStream {
+        val header = parseWavHeader(file, uiLanguage)
         return WavDataByteStream(file, header)
     }
 

@@ -32,6 +32,8 @@ class OnDeviceSpeechRecognizerHelper(
 
     companion object {
         private const val TAG = "OnDeviceSpeechHelper"
+        internal const val ERROR_LANGUAGE_NOT_SUPPORTED_CODE = 12
+        internal const val ERROR_LANGUAGE_UNAVAILABLE_CODE = 13
 
         /**
          * Checks whether hardware-accelerated on-device speech recognition is available.
@@ -48,8 +50,35 @@ class OnDeviceSpeechRecognizerHelper(
                 false
             }
         }
+
+        internal fun mapErrorCode(error: Int, uiLanguage: String = "es"): String {
+            val isEn = uiLanguage.equals("en", ignoreCase = true)
+            return when (error) {
+                SpeechRecognizer.ERROR_AUDIO -> if (isEn) "Audio recording error" else "Error de grabación de audio"
+                SpeechRecognizer.ERROR_CLIENT -> if (isEn) "Voice client error" else "Error del cliente de voz"
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> if (isEn) "Microphone permission not granted" else "Permiso de micrófono no concedido"
+                SpeechRecognizer.ERROR_NETWORK -> if (isEn) "Network error" else "Error de red"
+                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> if (isEn) "Network timeout" else "Tiempo de espera de red agotado"
+                SpeechRecognizer.ERROR_NO_MATCH -> if (isEn) "No speech recognized" else "No se reconoció ninguna palabra"
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> if (isEn) "Recognizer is busy" else "Reconocedor ocupado"
+                SpeechRecognizer.ERROR_SERVER -> if (isEn) "Voice server error" else "Error en el servidor de voz"
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> if (isEn) "Extended silence detected" else "Silencio prolongado detectado"
+                ERROR_LANGUAGE_NOT_SUPPORTED_CODE -> if (isEn) {
+                    "Language not supported by Android voice recognition. Install it in Android voice settings or use Vosk or Whisper Local."
+                } else {
+                    "Idioma no compatible con el reconocimiento de voz de Android. Instálalo en los ajustes de voz de Android o usa Vosk o Whisper local."
+                }
+                ERROR_LANGUAGE_UNAVAILABLE_CODE -> if (isEn) {
+                    "Language not downloaded for Android voice recognition. Install it in Android voice settings or use Vosk or Whisper Local."
+                } else {
+                    "Idioma no descargado para el reconocimiento de voz de Android. Instálalo en los ajustes de voz de Android o usa Vosk o Whisper local."
+                }
+                else -> if (isEn) "Recognition error ($error)" else "Error de reconocimiento ($error)"
+            }
+        }
     }
 
+    internal var uiLanguage: String = "es"
     private val mainHandler = Handler(Looper.getMainLooper())
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening: Boolean = false
@@ -102,7 +131,7 @@ class OnDeviceSpeechRecognizerHelper(
 
                 override fun onError(error: Int) {
                     isListening = false
-                    val errorMsg = mapErrorCode(error)
+                    val errorMsg = mapErrorCode(error, uiLanguage)
                     val fallback = lastPartialText
                     lastPartialText = ""
                     Log.e(TAG, "Speech error code $error: $errorMsg (fallbackChars=${fallback.length})")
@@ -162,7 +191,12 @@ class OnDeviceSpeechRecognizerHelper(
             } catch (e: Exception) {
                 Log.e(TAG, "Exception starting listening", e)
                 isListening = false
-                listener.onError(-1, e.message ?: "Error iniciando micrófono", "")
+                val fallbackMsg = if (uiLanguage.equals("en", ignoreCase = true)) {
+                    "Error starting microphone"
+                } else {
+                    "Error iniciando micrófono"
+                }
+                listener.onError(-1, e.message ?: fallbackMsg, "")
             }
         }
     }
@@ -201,21 +235,6 @@ class OnDeviceSpeechRecognizerHelper(
             } catch (e: Exception) {
                 Log.e(TAG, "Exception destroying SpeechRecognizer", e)
             }
-        }
-    }
-
-    private fun mapErrorCode(error: Int): String {
-        return when (error) {
-            SpeechRecognizer.ERROR_AUDIO -> "Error de grabación de audio"
-            SpeechRecognizer.ERROR_CLIENT -> "Error del cliente de voz"
-            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Permiso de micrófono no concedido"
-            SpeechRecognizer.ERROR_NETWORK -> "Error de red"
-            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Tiempo de espera de red agotado"
-            SpeechRecognizer.ERROR_NO_MATCH -> "No se reconoció ninguna palabra"
-            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Reconocedor ocupado"
-            SpeechRecognizer.ERROR_SERVER -> "Error en el servidor de voz"
-            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Silencio prolongado detectado"
-            else -> "Error de reconocimiento ($error)"
         }
     }
 }

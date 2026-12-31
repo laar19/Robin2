@@ -122,6 +122,10 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
     internal var inputConnectionOverride: (() -> InputConnection?)? = null
     internal var recordAudioPermissionOverride: (() -> Boolean)? = null
     internal var openAppIntentOverride: ((Intent) -> Unit)? = null
+    internal var startListeningOverride: ((String) -> Unit)? = null
+
+    @Volatile
+    private var cachedAudioLanguage: String = "es"
 
     internal fun getPreviewTextForTest(): String =
         if (::previewText.isInitialized) previewText.text.toString() else ""
@@ -138,7 +142,10 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
 
     internal fun setUiLanguageForTest(lang: String) {
         cachedUiLanguage = lang
+        speechHelper?.uiLanguage = lang
     }
+
+    private fun isEnUi(): Boolean = cachedUiLanguage.equals("en", ignoreCase = true)
 
     private fun hasRecordAudioPermission(): Boolean =
         recordAudioPermissionOverride?.invoke()
@@ -171,7 +178,10 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
                 val settingsRepo = settingsRepoOverride
                     ?: (application as? RobinApplication)?.container?.settingsRepository
                     ?: return@launch
-                cachedUiLanguage = settingsRepo.userSettingsFlow.first().uiLanguage
+                val settings = settingsRepo.userSettingsFlow.first()
+                cachedUiLanguage = settings.uiLanguage
+                cachedAudioLanguage = com.robin.app.data.normalizeAudioLanguage(settings.audioLanguage)
+                speechHelper?.uiLanguage = settings.uiLanguage
             } catch (_: Exception) {
                 // Keep cached language on read error
             }
@@ -264,14 +274,14 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
         }
 
         val appLabel = TextView(this).apply {
-            text = "Robin Voz Offline"
+            text = if (isEnUi()) "Robin Voice Offline" else "Robin Voz Offline"
             setTextColor(Color.parseColor("#9ECAFF"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
         val switchKeyboardBtn = ImageButton(this).apply {
-            contentDescription = "Cambiar de teclado"
+            contentDescription = if (isEnUi()) "Switch keyboard" else "Cambiar de teclado"
             layoutParams = LinearLayout.LayoutParams(dpToPx(38), dpToPx(38))
             background = createPillDrawable(Color.parseColor("#262E3D"), dpToPx(19))
             setImageResource(android.R.drawable.ic_menu_agenda)
@@ -289,7 +299,7 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
 
         // Status TextView
         statusText = TextView(this).apply {
-            text = "Toca el micrófono para dictar"
+            text = if (isEnUi()) "Tap the microphone to dictate" else "Toca el micrófono para dictar"
             setTextColor(Color.parseColor("#8E919A"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             gravity = Gravity.CENTER
@@ -310,7 +320,7 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
         }
 
         previewText = TextView(this).apply {
-            text = "El texto reconocido aparecerá aquí..."
+            text = if (isEnUi()) "Recognized text will appear here..." else "El texto reconocido aparecerá aquí..."
             setTextColor(Color.parseColor("#C3C7D2"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             maxLines = 2
@@ -516,12 +526,35 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
             speechStartTime = System.currentTimeMillis()
             updateUiListening(true)
             if (::statusText.isInitialized) {
-                statusText.text = "Iniciando escucha..."
+                statusText.text = if (isEnUi()) "Starting listening..." else "Iniciando escucha..."
             }
             if (::previewText.isInitialized) {
-                previewText.text = if (isSensitiveSession) SENSITIVE_PREVIEW_MASK else "Escuchando..."
+                previewText.text = if (isSensitiveSession) {
+                    SENSITIVE_PREVIEW_MASK
+                } else {
+                    if (isEnUi()) "Listening..." else "Escuchando..."
+                }
             }
-            speechHelper?.startListening()
+            serviceScope.launch {
+                val settingsRepo = settingsRepoOverride
+                    ?: (application as? RobinApplication)?.container?.settingsRepository
+                try {
+                    val settings = settingsRepo?.userSettingsFlow?.first()
+                    if (settings != null) {
+                        cachedUiLanguage = settings.uiLanguage
+                        cachedAudioLanguage = com.robin.app.data.normalizeAudioLanguage(settings.audioLanguage)
+                        speechHelper?.uiLanguage = settings.uiLanguage
+                    }
+                } catch (_: Exception) {
+                }
+                val bcp47 = com.robin.app.data.audioLanguageToBcp47(cachedAudioLanguage)
+                val override = startListeningOverride
+                if (override != null) {
+                    override(bcp47)
+                } else {
+                    speechHelper?.startListening(bcp47)
+                }
+            }
         }
     }
 
@@ -554,11 +587,11 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
         if (!::micButton.isInitialized || !::statusText.isInitialized) return
         if (listening) {
             micButton.background = createCircleDrawable(Color.parseColor("#EF4444")) // Red pulsing
-            statusText.text = "Escuchando voz..."
+            statusText.text = if (isEnUi()) "Listening..." else "Escuchando voz..."
             statusText.setTextColor(Color.parseColor("#F87171"))
         } else {
             micButton.background = createCircleDrawable(Color.parseColor("#2563EB")) // Blue normal
-            statusText.text = "Dictado en pausa"
+            statusText.text = if (isEnUi()) "Dictation paused" else "Dictado en pausa"
             statusText.setTextColor(Color.parseColor("#8E919A"))
             resetWaveBars()
         }
@@ -574,14 +607,14 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
     // OnDeviceSpeechRecognizerHelper.Listener implementations
     override fun onReadyForSpeech() {
         if (::statusText.isInitialized) {
-            statusText.text = "¡Habla ahora!"
+            statusText.text = if (isEnUi()) "Speak now!" else "¡Habla ahora!"
             statusText.setTextColor(Color.parseColor("#4ADE80"))
         }
     }
 
     override fun onBeginningOfSpeech() {
         if (::statusText.isInitialized) {
-            statusText.text = "Detectando audio..."
+            statusText.text = if (isEnUi()) "Detecting audio..." else "Detectando audio..."
         }
     }
 
@@ -685,7 +718,7 @@ class VoiceInputMethodService : InputMethodService(), OnDeviceSpeechRecognizerHe
 
     override fun onEndOfSpeech() {
         if (::statusText.isInitialized) {
-            statusText.text = "Procesando transcripción..."
+            statusText.text = if (isEnUi()) "Processing transcription..." else "Procesando transcripción..."
         }
     }
 

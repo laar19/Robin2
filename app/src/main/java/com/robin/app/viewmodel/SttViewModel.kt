@@ -151,31 +151,64 @@ class SttViewModel @JvmOverloads constructor(
 
     private val engineSelectionLock = Any()
     private var pendingEngineSelection: String? = null
+    private var pendingAudioLanguage: String? = null
 
     init {
         viewModelScope.launch {
             settingsRepo.userSettingsFlow.collect { settings ->
-                uiLanguage.value = settings.uiLanguage
-                currentLanguage.value = settings.audioLanguage
-                latestWifiOnly = settings.downloadWifiOnly
-                val engineToApply = synchronized(engineSelectionLock) {
-                    val pending = pendingEngineSelection
-                    if (pending == null) {
-                        settings.defaultSttEngine
-                    } else if (settings.defaultSttEngine == pending) {
-                        pendingEngineSelection = null
-                        settings.defaultSttEngine
-                    } else {
-                        pending
+                val resolvedUiLang = settings.uiLanguage
+                uiLanguage.value = resolvedUiLang
+                speechManager.setUiLanguage(resolvedUiLang)
+                (androidSttEngine as? AndroidSttEngine)?.uiLanguage = resolvedUiLang
+                (voskEngine as? VoskEngine)?.uiLanguage = resolvedUiLang
+                (whisperLocalEngine as? WhisperLocalEngine)?.uiLanguage = resolvedUiLang
+                (audioRecorder as? AudioRecorder)?.uiLanguage = resolvedUiLang
+
+                val normalizedIncomingAudio = com.robin.app.data.normalizeAudioLanguage(settings.audioLanguage)
+                val (audioToApply, engineToApply) = synchronized(engineSelectionLock) {
+                    val audio = when (val pendingAudio = pendingAudioLanguage) {
+                        null -> normalizedIncomingAudio
+                        normalizedIncomingAudio -> {
+                            pendingAudioLanguage = null
+                            normalizedIncomingAudio
+                        }
+                        else -> pendingAudio
                     }
+                    val engine = when (val pending = pendingEngineSelection) {
+                        null -> settings.defaultSttEngine
+                        settings.defaultSttEngine -> {
+                            pendingEngineSelection = null
+                            settings.defaultSttEngine
+                        }
+                        else -> pending
+                    }
+                    audio to engine
                 }
+                val audioChanged = currentLanguage.value != audioToApply
+                currentLanguage.value = audioToApply
+                latestWifiOnly = settings.downloadWifiOnly
                 chosenEngine.value = engineToApply
+                if (audioChanged && observeCatalogUpdates) {
+                    checkModelStatuses()
+                }
             }
         }
 
         if (observeCatalogUpdates) {
             checkModelStatuses()
             initModelObservers()
+        }
+    }
+
+    fun setAudioLanguage(lang: String) {
+        val normalized = com.robin.app.data.normalizeAudioLanguage(lang)
+        synchronized(engineSelectionLock) {
+            pendingAudioLanguage = normalized
+        }
+        currentLanguage.value = normalized
+        checkModelStatuses()
+        viewModelScope.launch {
+            settingsRepo.setAudioLanguage(normalized)
         }
     }
 
@@ -240,9 +273,12 @@ class SttViewModel @JvmOverloads constructor(
 
     fun checkModelStatuses() {
         val app = getApplication<Application>()
-        isVoskDownloaded.value = ModelDownloadManager.isModelDownloaded(app, "vosk_es") || ModelDownloadManager.isModelDownloaded(app, "vosk_en")
+        val lang = com.robin.app.data.normalizeAudioLanguage(currentLanguage.value)
+        val voskModelId = if (lang == "en") ModelDownloadManager.VOSK_EN else ModelDownloadManager.VOSK
+        val piperModelId = if (lang == "en") ModelDownloadManager.PIPER_EN else ModelDownloadManager.PIPER_ES
+        isVoskDownloaded.value = ModelDownloadManager.isModelDownloaded(app, voskModelId)
         isWhisperDownloaded.value = ModelDownloadManager.isModelDownloaded(app, ModelDownloadManager.WHISPER_TINY)
-        isPiperDownloaded.value = ModelDownloadManager.isModelDownloaded(app, ModelDownloadManager.PIPER_ES) || ModelDownloadManager.isModelDownloaded(app, ModelDownloadManager.PIPER_EN)
+        isPiperDownloaded.value = ModelDownloadManager.isModelDownloaded(app, piperModelId)
         totalModelsStorageBytes.value = ModelDownloadManager.getTotalModelsStorageBytes(app)
     }
 
@@ -873,7 +909,8 @@ class SttViewModel @JvmOverloads constructor(
                         _statusDetail.value = "$pct%"
                         _sttStatus.value = SttStatus.DECODING
                     },
-                    isCancelled = { !isActive }
+                    isCancelled = { !isActive },
+                    uiLanguage = uiLanguage.value
                 )
 
                 val segments = AudioDecoder.splitWavIfNecessary(decodedInfo.wavFile, 300, 3)
@@ -915,7 +952,11 @@ class SttViewModel @JvmOverloads constructor(
             } catch (ex: UnsupportedAudioFormatException) {
                 _statusDetail.value = null
                 _sttStatus.value = SttStatus.ERROR
-                _matchError.value = "Formato no soportado: ${ex.detectedFormat}. ${ex.message}"
+                _matchError.value = if (uiLanguage.value.equals("en", ignoreCase = true)) {
+                    "Unsupported format: ${ex.detectedFormat}. ${ex.message}"
+                } else {
+                    "Formato no soportado: ${ex.detectedFormat}. ${ex.message}"
+                }
             } catch (e: Exception) {
                 _statusDetail.value = null
                 _sttStatus.value = if (e is WhisperApiException.EmptyResponse || e is GeminiApiException.EmptyResponse) {

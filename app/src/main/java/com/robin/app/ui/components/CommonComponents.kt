@@ -243,6 +243,65 @@ fun EngineListItem(
 }
 
 @Composable
+fun VoiceLanguageSelector(
+    selectedLanguage: String,
+    uiLanguage: String,
+    enabled: Boolean,
+    onLanguageSelected: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isEnUi = uiLanguage.equals("en", ignoreCase = true)
+    val label = if (isEnUi) "Voice language:" else "Idioma de voz:"
+    val normalizedSelected = if (selectedLanguage.trim().lowercase().startsWith("en")) "en" else "es"
+
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(16.dp),
+        elevation = CardDefaults.cardElevation(2.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { onLanguageSelected("es") },
+                    enabled = enabled,
+                    modifier = Modifier.testTag("voice_language_es"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (normalizedSelected == "es") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = if (normalizedSelected == "es") MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                    ),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Text("ES", style = TextStyleWithSafeSize().copy(fontWeight = FontWeight.Bold))
+                }
+                Button(
+                    onClick = { onLanguageSelected("en") },
+                    enabled = enabled,
+                    modifier = Modifier.testTag("voice_language_en"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (normalizedSelected == "en") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = if (normalizedSelected == "en") MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                    ),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Text("EN", style = TextStyleWithSafeSize().copy(fontWeight = FontWeight.Bold))
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun TextStyleWithSafeSize() = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp)
 
 @Composable

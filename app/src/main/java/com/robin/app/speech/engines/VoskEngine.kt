@@ -130,9 +130,13 @@ class VoskEngine @JvmOverloads constructor(
     private val textAdapter = moshi.adapter(VoskTextResult::class.java)
     private val partialAdapter = moshi.adapter(VoskPartialResult::class.java)
 
+    internal var uiLanguage: String = "es"
+
     fun resolveModelId(lang: String): String {
-        return if (lang.equals("en", ignoreCase = true)) "vosk_en" else "vosk_es"
+        return if (com.robin.app.data.normalizeAudioLanguage(lang) == "en") "vosk_en" else "vosk_es"
     }
+
+    private fun isEnUi(): Boolean = uiLanguage.equals("en", ignoreCase = true)
 
     override fun isAvailable(context: Context, lang: String): Boolean {
         val modelId = resolveModelId(lang)
@@ -183,7 +187,10 @@ class VoskEngine @JvmOverloads constructor(
         withContext(ioDispatcher) {
             val modelId = resolveModelId(lang)
             val dir = resolveVoskModelDir(context, modelId)
-                ?: throw IllegalStateException("Modelo Vosk '$modelId' no está instalado. Ve a Ajustes para descargarlo.")
+                ?: throw IllegalStateException(
+                    if (isEnUi()) "Vosk model '$modelId' is not installed. Go to Settings to download it."
+                    else "Modelo Vosk '$modelId' no está instalado. Ve a Ajustes para descargarlo."
+                )
 
             val path = dir.absolutePath
             if (loadedModel != null && loadedModelPath == path) {
@@ -427,15 +434,25 @@ class VoskEngine @JvmOverloads constructor(
 
     override suspend fun transcribe(file: File, lang: String): Result<String> = withContext(ioDispatcher) {
         if (!file.exists() || file.length() <= 12L) {
-            return@withContext Result.failure(IllegalArgumentException("Archivo de audio vacío o inexistente"))
+            return@withContext Result.failure(
+                IllegalArgumentException(
+                    if (isEnUi()) "Audio file is empty or does not exist"
+                    else "Archivo de audio vacío o inexistente"
+                )
+            )
         }
 
         var session: VoskSession? = null
         try {
             val fullResult = StringBuilder()
-            WavReader.openDataByteStream(file).use { dataStream ->
+            WavReader.openDataByteStream(file, uiLanguage).use { dataStream ->
                 if (dataStream.header.dataSizeBytes <= 0L) {
-                    return@withContext Result.failure(IllegalArgumentException("El archivo WAV no contiene muestras de audio"))
+                    return@withContext Result.failure(
+                        IllegalArgumentException(
+                            if (isEnUi()) "The WAV file contains no audio samples"
+                            else "El archivo WAV no contiene muestras de audio"
+                        )
+                    )
                 }
                 session = createSession(lang)
                 val byteBuffer = ByteArray(4096)

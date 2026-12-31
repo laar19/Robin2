@@ -181,6 +181,10 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
     internal var serviceScope: CoroutineScope = CoroutineScope(Dispatchers.IO)
     internal var settingsRepoOverride: SettingsRepository? = null
     internal var transcriptionRepoOverride: TranscriptionRepository? = null
+    internal var startListeningOverride: ((String) -> Unit)? = null
+
+    @Volatile
+    private var cachedAudioLanguage: String = "es"
 
     internal fun getStatusTextForTest(): String =
         if (::statusText.isInitialized) statusText.text.toString() else ""
@@ -190,7 +194,10 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
 
     internal fun setUiLanguageForTest(lang: String) {
         cachedUiLanguage = lang
+        speechHelper?.uiLanguage = lang
     }
+
+    private fun isEnUi(): Boolean = cachedUiLanguage.equals("en", ignoreCase = true)
 
     private fun refreshUiLanguageAsync() {
         serviceScope.launch {
@@ -198,7 +205,10 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
                 val settingsRepo = settingsRepoOverride
                     ?: (application as? RobinApplication)?.container?.settingsRepository
                     ?: return@launch
-                cachedUiLanguage = settingsRepo.userSettingsFlow.first().uiLanguage
+                val settings = settingsRepo.userSettingsFlow.first()
+                cachedUiLanguage = settings.uiLanguage
+                cachedAudioLanguage = com.robin.app.data.normalizeAudioLanguage(settings.audioLanguage)
+                speechHelper?.uiLanguage = settings.uiLanguage
             } catch (_: Exception) {
                 // Keep previous cached language
             }
@@ -264,10 +274,14 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Robin Widget Flotante",
+                if (isEnUi()) "Robin Floating Widget" else "Robin Widget Flotante",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Muestra la burbuja flotante de dictado por voz"
+                description = if (isEnUi()) {
+                    "Shows the floating voice dictation bubble"
+                } else {
+                    "Muestra la burbuja flotante de dictado por voz"
+                }
                 setShowBadge(false)
             }
             val manager = getSystemService(NotificationManager::class.java)
@@ -289,11 +303,11 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
         )
 
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Burbuja de Dictado Activa")
-            .setContentText("Toca la burbuja en pantalla para transcribir")
+            .setContentTitle(if (isEnUi()) "Dictation Bubble Active" else "Burbuja de Dictado Activa")
+            .setContentText(if (isEnUi()) "Tap the bubble on screen to transcribe" else "Toca la burbuja en pantalla para transcribir")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pOpenIntent)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cerrar", pStopIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, if (isEnUi()) "Close" else "Cerrar", pStopIntent)
             .setOngoing(true)
             .build()
 
@@ -356,7 +370,7 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
         }
 
         statusText = TextView(this).apply {
-            text = "Escuchando..."
+            text = if (isEnUi()) "Listening..." else "Escuchando..."
             setTextColor(Color.parseColor("#60A5FA"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -381,7 +395,7 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
         cardLayout.addView(cardHeader)
 
         liveText = TextView(this).apply {
-            text = "Habla ahora para dictar..."
+            text = if (isEnUi()) "Speak now to dictate..." else "Habla ahora para dictar..."
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             maxLines = 4
@@ -463,10 +477,35 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
             updateBubbleState(true)
             if (::cardLayout.isInitialized) cardLayout.visibility = View.VISIBLE
             if (::liveText.isInitialized) {
-                liveText.text = if (isSensitiveSession) SENSITIVE_PREVIEW_MASK else "Escuchando..."
+                liveText.text = if (isSensitiveSession) {
+                    SENSITIVE_PREVIEW_MASK
+                } else {
+                    if (isEnUi()) "Listening..." else "Escuchando..."
+                }
             }
-            if (::statusText.isInitialized) statusText.text = "Micrófono activo"
-            speechHelper?.startListening()
+            if (::statusText.isInitialized) {
+                statusText.text = if (isEnUi()) "Microphone active" else "Micrófono activo"
+            }
+            serviceScope.launch {
+                val settingsRepo = settingsRepoOverride
+                    ?: (application as? RobinApplication)?.container?.settingsRepository
+                try {
+                    val settings = settingsRepo?.userSettingsFlow?.first()
+                    if (settings != null) {
+                        cachedUiLanguage = settings.uiLanguage
+                        cachedAudioLanguage = com.robin.app.data.normalizeAudioLanguage(settings.audioLanguage)
+                        speechHelper?.uiLanguage = settings.uiLanguage
+                    }
+                } catch (_: Exception) {
+                }
+                val bcp47 = com.robin.app.data.audioLanguageToBcp47(cachedAudioLanguage)
+                val override = startListeningOverride
+                if (override != null) {
+                    override(bcp47)
+                } else {
+                    speechHelper?.startListening(bcp47)
+                }
+            }
         }
     }
 
@@ -485,14 +524,14 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
     // OnDeviceSpeechRecognizerHelper.Listener
     override fun onReadyForSpeech() {
         if (::statusText.isInitialized) {
-            statusText.text = "Listo para escuchar"
+            statusText.text = if (isEnUi()) "Ready to listen" else "Listo para escuchar"
             statusText.setTextColor(Color.parseColor("#4ADE80"))
         }
     }
 
     override fun onBeginningOfSpeech() {
         if (::statusText.isInitialized) {
-            statusText.text = "Grabando audio..."
+            statusText.text = if (isEnUi()) "Recording audio..." else "Grabando audio..."
         }
     }
 
@@ -522,7 +561,7 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
                     statusText.text = passwordBlockedMessage(cachedUiLanguage)
                     statusText.setTextColor(Color.parseColor("#F59E0B"))
                 } else {
-                    statusText.text = "¡Transcripción completada!"
+                    statusText.text = if (isEnUi()) "Transcription completed!" else "¡Transcripción completada!"
                     statusText.setTextColor(Color.parseColor("#4ADE80"))
                 }
             }
@@ -549,7 +588,9 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
     }
 
     override fun onEndOfSpeech() {
-        if (::statusText.isInitialized) statusText.text = "Procesando..."
+        if (::statusText.isInitialized) {
+            statusText.text = if (isEnUi()) "Processing..." else "Procesando..."
+        }
     }
 
     internal fun handleCompletedTranscription(
@@ -574,14 +615,15 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
         // 1. Copy text to system clipboard (marked sensitive on Android 13+)
         try {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clip = ClipData.newPlainText("Robin Dictado", trimmed)
+            val clipLabel = if (isEnUi()) "Robin Dictation" else "Robin Dictado"
+            val clip = ClipData.newPlainText(clipLabel, trimmed)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 clip.description.extras = PersistableBundle().apply {
                     putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
                 }
             }
             clipboard.setPrimaryClip(clip)
-            Toast.makeText(this, "Copiado", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, if (isEnUi()) "Copied" else "Copiado", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             Log.e(TAG, "Error copying to clipboard", e)
         }
@@ -589,7 +631,11 @@ class FloatingVoiceService : Service(), OnDeviceSpeechRecognizerHelper.Listener 
         // 2. Direct injection via AccessibilityService if active
         val injected = VoiceAccessibilityService.injectTextIntoFocusedView(trimmed)
         if (injected) {
-            Toast.makeText(this, "✓ Inyectado en campo activo", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                if (isEnUi()) "✓ Inserted into active field" else "✓ Inyectado en campo activo",
+                Toast.LENGTH_SHORT
+            ).show()
         }
 
         // 3. Persist to Room Database reading live DataStore preference (fail closed)

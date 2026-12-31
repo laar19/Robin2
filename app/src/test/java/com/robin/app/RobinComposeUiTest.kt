@@ -116,7 +116,7 @@ class RobinComposeUiTest {
         composeTestRule.onNodeWithTag("download_vosk_button")
             .performScrollTo()
             .assertIsDisplayed()
-        composeTestRule.onNodeWithText("Descargar Vosk (es)", substring = true)
+        composeTestRule.onNodeWithText("Descargar Vosk (ES)", substring = true)
             .assertIsDisplayed()
 
         // Ready Offline badge should NOT appear when no local model is installed
